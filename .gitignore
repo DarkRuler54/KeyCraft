@@ -1,0 +1,33 @@
+# Build output
+/target/
+/dist/
+/shots/
+*.pdb
+
+# Working notes of the build tool (not part of the published source)
+/MECHANICS.md
+/mechanics.json
+
+# Local user data, exports, backups and secrets
+/KeyCraft/
+*.json
+*.json.tmp
+*.bak
+*.log
+.env
+.env.*
+*.pfx
+*.pem
+*.key
+*.zip
+*.exe
+*.dll
+/.cargo/credentials*
+/.cargo/config.local.toml
+
+# Editors and OS
+.vscode/
+.idea/
+*.swp
+Thumbs.db
+desktop.ini
