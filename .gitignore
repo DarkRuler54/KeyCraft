@@ -31,3 +31,6 @@
 *.swp
 Thumbs.db
 desktop.ini
+
+# Private developer documentation
+/GITHUB.md
