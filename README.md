@@ -9,7 +9,7 @@ für verschiedene Empfänger verwenden, ohne die Vorlage jedes Mal zu ändern.
 KeyCraft läuft lokal auf Windows (64 Bit). Alle enthaltenen Funktionen sind kostenlos,
 auch bei beruflicher Nutzung. Es gibt keine Kaufaufforderung, kein Konto und kein Ablaufdatum.
 
-[Erste Schritte](#erste-schritte) · [Datenschutz](DATENSCHUTZ.md) · [Eigenes GitHub-Repository anlegen](GITHUB.md) · [Änderungen](CHANGELOG.md)
+[Erste Schritte](#erste-schritte) · [Datenschutz](DATENSCHUTZ.md) · [Änderungen](CHANGELOG.md)
 
 ![KeyCraft mit Beispielbibliothek, Ordnern und dem Editor für die Grußformel](docs/keycraft.png)
 
@@ -112,7 +112,6 @@ cargo build --release --locked
 Das Skript erzeugt in `dist` die Setup-Datei, ein portables ZIP, das Quellpaket und die SHA-256-Prüfsummen.
 Es ersetzt beim Erstellen der EXE lokale Profil- und Projektpfade durch neutrale Angaben.
 Falls nur signierte PowerShell-Skripte zugelassen sind, nutze für die Pakete den mitgelieferten GitHub-Workflow.
-Die [GitHub-Anleitung](GITHUB.md) beschreibt den Weg vom Quellpaket zum Repository ohne Kommandozeile.
 
 | Startoption | Zweck |
 | --- | --- |
