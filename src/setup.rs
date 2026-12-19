@@ -1,0 +1,524 @@
+//! KeyCraft's own installer and uninstaller (Windows).
+//!
+//! The same program is the setup: started with `--install`, or under a file name containing
+//! "setup" (KeyCraft-1.0.0-Setup.exe), it shows a small install wizard. The setup only runs with
+//! administrator rights: without them it asks Windows (UAC) to start it again elevated, and stops
+//! if that is refused. It installs for all users into C:\Program Files\KeyCraft, adds a Start menu
+//! entry for everybody (optionally a desktop shortcut), and registers itself under
+//! "Apps & Features" (HKLM) with `KeyCraft.exe --uninstall` as the uninstaller, which elevates the
+//! same way. The C runtime is linked in (.cargo/config.toml), so no other files or runtimes are
+//! needed.
+
+use egui::{Color32, RichText, Vec2};
+use std::path::{Path, PathBuf};
+use windows::core::{w, Interface, HSTRING, PCWSTR};
+use windows::Win32::Foundation::ERROR_CANCELLED;
+use windows::Win32::System::Com::*;
+use windows::Win32::System::Registry::*;
+use windows::Win32::UI::Shell::*;
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+const UNINSTALL_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\KeyCraft");
+const RUN_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
+const README: &str = include_str!("../LIESMICH.txt");
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+pub fn is_setup_mode(args: &[String]) -> bool {
+    if args.iter().any(|a| a == "--install") {
+        return true;
+    }
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_lowercase()))
+        .map(|n| n.contains("setup"))
+        .unwrap_or(false)
+}
+
+// ---------------------------------------------------------------------------
+// Administrator rights
+
+/// Whether this process runs with full administrator rights (elevated token).
+pub fn is_admin() -> bool {
+    unsafe { IsUserAnAdmin().as_bool() }
+}
+
+/// Makes sure the setup or uninstaller runs as administrator. Returns true when this process may
+/// go on; otherwise it has started an elevated copy (or the person refused) and should exit.
+pub fn ensure_admin(args: &[String]) -> bool {
+    if is_admin() {
+        return true;
+    }
+    if args.iter().any(|a| a == "--elevated") {
+        // Started elevated already, yet still without rights (account isn't an administrator).
+        message(
+            "KeyCraft kann nur mit Administratorrechten installiert oder entfernt werden.\n\nBitte mit einem Administratorkonto anmelden oder die Setup-Datei per Rechtsklick „Als Administrator ausführen“.",
+            MB_OK | MB_ICONERROR,
+        );
+        return false;
+    }
+    let exe = std::env::current_exe().unwrap_or_default();
+    let mut params: Vec<String> = args.iter().skip(1).map(|a| format!("\"{}\"", a.replace('"', ""))).collect();
+    params.push("--elevated".into());
+    let params = HSTRING::from(params.join(" "));
+    let file = HSTRING::from(exe.as_os_str());
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+        lpVerb: w!("runas"),
+        lpFile: PCWSTR(file.as_ptr()),
+        lpParameters: PCWSTR(params.as_ptr()),
+        nShow: SW_SHOWNORMAL.0,
+        ..Default::default()
+    };
+    unsafe {
+        if let Err(e) = ShellExecuteExW(&mut info) {
+            if e.code() == ERROR_CANCELLED.to_hresult() {
+                message(
+                    "Für die Installation von KeyCraft werden Administratorrechte benötigt.\n\nDas Setup wurde abgebrochen.",
+                    MB_OK | MB_ICONWARNING,
+                );
+            } else {
+                message(&format!("Das Setup konnte nicht mit Administratorrechten gestartet werden.\n\n{e}"), MB_OK | MB_ICONERROR);
+            }
+        }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Places
+
+fn known_folder(id: &windows::core::GUID) -> Option<PathBuf> {
+    unsafe {
+        let p = SHGetKnownFolderPath(id, KNOWN_FOLDER_FLAG(0), None).ok()?;
+        let s = p.to_string().ok();
+        CoTaskMemFree(Some(p.0 as *const core::ffi::c_void));
+        s.map(PathBuf::from)
+    }
+}
+
+/// C:\Program Files\KeyCraft (shown as "C:\Programme" on German Windows).
+pub fn default_dir() -> PathBuf {
+    known_folder(&FOLDERID_ProgramFiles)
+        .or_else(|| std::env::var_os("ProgramFiles").map(PathBuf::from))
+        .unwrap_or_else(|| PathBuf::from("C:\\Program Files"))
+        .join("KeyCraft")
+}
+
+/// Start menu entry for all users.
+fn start_menu_link() -> Option<PathBuf> {
+    known_folder(&FOLDERID_CommonPrograms).map(|p| p.join("KeyCraft.lnk"))
+}
+
+/// Desktop shortcut for all users (public desktop).
+fn desktop_link() -> Option<PathBuf> {
+    known_folder(&FOLDERID_PublicDesktop).map(|p| p.join("KeyCraft.lnk"))
+}
+
+/// Places an earlier per-user version of this setup used.
+fn old_user_links() -> Vec<PathBuf> {
+    [known_folder(&FOLDERID_Programs), known_folder(&FOLDERID_Desktop)]
+        .into_iter()
+        .flatten()
+        .map(|p| p.join("KeyCraft.lnk"))
+        .collect()
+}
+
+fn create_shortcut(lnk: &Path, target: &Path, args: &str, description: &str) -> Result<(), String> {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).map_err(|e| e.to_string())?;
+        let dir = target.parent().unwrap_or(Path::new("."));
+        link.SetPath(&HSTRING::from(target.as_os_str())).map_err(|e| e.to_string())?;
+        link.SetArguments(&HSTRING::from(args)).map_err(|e| e.to_string())?;
+        link.SetWorkingDirectory(&HSTRING::from(dir.as_os_str())).map_err(|e| e.to_string())?;
+        link.SetDescription(&HSTRING::from(description)).map_err(|e| e.to_string())?;
+        link.SetIconLocation(&HSTRING::from(target.as_os_str()), 0).map_err(|e| e.to_string())?;
+        let file: IPersistFile = link.cast().map_err(|e| e.to_string())?;
+        file.Save(&HSTRING::from(lnk.as_os_str()), true).map_err(|e| format!("Verknüpfung {}: {e}", lnk.display()))?;
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Registry
+
+fn reg_string(root: HKEY, key: PCWSTR, name: PCWSTR, value: &str) -> Result<(), String> {
+    let v: Vec<u16> = value.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        RegSetKeyValueW(root, key, name, REG_SZ.0, Some(v.as_ptr() as *const _), (v.len() * 2) as u32)
+            .ok()
+            .map_err(|e| format!("Registrierung fehlgeschlagen: {e}"))
+    }
+}
+
+fn reg_dword(root: HKEY, key: PCWSTR, name: PCWSTR, value: u32) {
+    unsafe {
+        let _ = RegSetKeyValueW(root, key, name, REG_DWORD.0, Some(&value as *const u32 as *const _), 4);
+    }
+}
+
+fn reg_read_string(root: HKEY, key: PCWSTR, name: PCWSTR) -> Option<String> {
+    unsafe {
+        let mut buf = [0u16; 1024];
+        let mut len = (buf.len() * 2) as u32;
+        let r = RegGetValueW(root, key, name, RRF_RT_REG_SZ, None, Some(buf.as_mut_ptr() as *mut _), Some(&mut len));
+        if r.is_err() {
+            return None;
+        }
+        let n = buf.iter().position(|c| *c == 0).unwrap_or(0);
+        Some(String::from_utf16_lossy(&buf[..n]))
+    }
+}
+
+/// "Mit Windows starten" for all users (HKLM Run).
+fn set_machine_autostart(on: bool, exe: &Path) {
+    unsafe {
+        if on {
+            let _ = reg_string(HKEY_LOCAL_MACHINE, RUN_KEY, w!("KeyCraft"), &format!("\"{}\" --minimized", exe.display()));
+        } else {
+            let _ = RegDeleteKeyValueW(HKEY_LOCAL_MACHINE, RUN_KEY, w!("KeyCraft"));
+        }
+    }
+}
+
+fn installed_dir() -> Option<PathBuf> {
+    reg_read_string(HKEY_LOCAL_MACHINE, UNINSTALL_KEY, w!("InstallLocation")).map(PathBuf::from)
+}
+
+/// Removes what an earlier per-user version of this setup left (HKCU entry, its folder and links).
+fn remove_old_user_install(new_dir: &Path) {
+    if let Some(old) = reg_read_string(HKEY_CURRENT_USER, UNINSTALL_KEY, w!("InstallLocation")).map(PathBuf::from) {
+        if old != new_dir {
+            let _ = std::fs::remove_file(old.join("KeyCraft.exe"));
+            let _ = std::fs::remove_file(old.join("LIESMICH.txt"));
+            let _ = std::fs::remove_dir(&old);
+        }
+        unsafe {
+            let _ = RegDeleteTreeW(HKEY_CURRENT_USER, UNINSTALL_KEY);
+            let _ = RegDeleteKeyW(HKEY_CURRENT_USER, UNINSTALL_KEY);
+        }
+        for lnk in old_user_links() {
+            let _ = std::fs::remove_file(lnk);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Install / uninstall
+
+pub struct InstallOptions {
+    pub dir: PathBuf,
+    pub desktop: bool,
+    pub autostart: bool,
+}
+
+/// Copies KeyCraft into the folder and registers it for all users. Needs administrator rights.
+pub fn install(opts: &InstallOptions) -> Result<PathBuf, String> {
+    if !is_admin() {
+        return Err("Für die Installation werden Administratorrechte benötigt.".into());
+    }
+    let me = std::env::current_exe().map_err(|e| e.to_string())?;
+    // An older KeyCraft that is running keeps its file locked: ask it to save and quit.
+    crate::engine::quit_running_instance();
+    std::fs::create_dir_all(&opts.dir).map_err(|e| format!("Ordner konnte nicht angelegt werden: {e}"))?;
+    let target = opts.dir.join("KeyCraft.exe");
+    let mut last_err = String::new();
+    let mut copied = false;
+    for _ in 0..20 {
+        match std::fs::copy(&me, &target) {
+            Ok(_) => {
+                copied = true;
+                break;
+            }
+            Err(e) => {
+                last_err = e.to_string();
+                std::thread::sleep(std::time::Duration::from_millis(250));
+            }
+        }
+    }
+    if !copied {
+        return Err(format!("KeyCraft.exe konnte nicht kopiert werden: {last_err}"));
+    }
+    let _ = std::fs::write(opts.dir.join("LIESMICH.txt"), README.replace("\r\n", "\n").replace('\n', "\r\n"));
+    let _ = std::fs::write(opts.dir.join("DATENSCHUTZ.md"), include_str!("../DATENSCHUTZ.md"));
+    let _ = std::fs::write(opts.dir.join("KeyCraft-Lizenz.txt"), include_str!("../LICENSE"));
+    remove_old_user_install(&opts.dir);
+
+    if let Some(lnk) = start_menu_link() {
+        create_shortcut(&lnk, &target, "", "KeyCraft – Textbausteine")?;
+    }
+    match desktop_link() {
+        Some(lnk) if opts.desktop => create_shortcut(&lnk, &target, "", "KeyCraft – Textbausteine")?,
+        Some(lnk) => {
+            let _ = std::fs::remove_file(lnk);
+        }
+        None => {}
+    }
+    set_machine_autostart(opts.autostart, &target);
+    // A per-user start entry of an earlier version would start KeyCraft from the old place.
+    crate::engine::set_autostart(false);
+
+    let size_kb = std::fs::metadata(&target).map(|m| (m.len() / 1024) as u32).unwrap_or(0);
+    let k = UNINSTALL_KEY;
+    reg_string(HKEY_LOCAL_MACHINE, k, w!("DisplayName"), "KeyCraft")?;
+    reg_string(HKEY_LOCAL_MACHINE, k, w!("DisplayVersion"), VERSION)?;
+    reg_string(HKEY_LOCAL_MACHINE, k, w!("Publisher"), "KeyCraft (Freeware)")?;
+    reg_string(HKEY_LOCAL_MACHINE, k, w!("DisplayIcon"), &format!("{},0", target.display()))?;
+    reg_string(HKEY_LOCAL_MACHINE, k, w!("InstallLocation"), &opts.dir.display().to_string())?;
+    reg_string(HKEY_LOCAL_MACHINE, k, w!("UninstallString"), &format!("\"{}\" --uninstall", target.display()))?;
+    reg_string(HKEY_LOCAL_MACHINE, k, w!("QuietUninstallString"), &format!("\"{}\" --uninstall --quiet", target.display()))?;
+    reg_dword(HKEY_LOCAL_MACHINE, k, w!("EstimatedSize"), size_kb);
+    reg_dword(HKEY_LOCAL_MACHINE, k, w!("NoModify"), 1);
+    reg_dword(HKEY_LOCAL_MACHINE, k, w!("NoRepair"), 1);
+    Ok(target)
+}
+
+/// Starts the installed KeyCraft as the signed-in user, not elevated: Explorer opens it with
+/// normal rights, so autotexts work in ordinary programs and nothing runs as administrator.
+pub fn start_unelevated(exe: &Path) {
+    let _ = std::process::Command::new("explorer.exe").arg(exe).spawn();
+}
+
+fn message(text: &str, flags: MESSAGEBOX_STYLE) -> MESSAGEBOX_RESULT {
+    unsafe { MessageBoxW(None, &HSTRING::from(text), w!("KeyCraft"), flags) }
+}
+
+pub fn profile_error(text: &str) {
+    message(text, MB_OK | MB_ICONERROR);
+}
+
+/// `KeyCraft.exe --uninstall [--quiet]`: removes KeyCraft (and on request its data). Needs
+/// administrator rights (main.rs calls `ensure_admin` first).
+pub fn uninstall(quiet: bool) {
+    if !quiet && message("Möchten Sie KeyCraft wirklich von diesem Computer entfernen?", MB_YESNO | MB_ICONQUESTION) != IDYES {
+        return;
+    }
+    let me = std::env::current_exe().unwrap_or_default();
+    let dir = installed_dir().unwrap_or_else(|| me.parent().map(Path::to_path_buf).unwrap_or_default());
+
+    // A running KeyCraft (the tray program) saves and quits first.
+    crate::engine::quit_running_instance();
+    set_machine_autostart(false, &me);
+    crate::engine::set_autostart(false);
+    for lnk in [start_menu_link(), desktop_link()].into_iter().flatten().chain(old_user_links()) {
+        let _ = std::fs::remove_file(lnk);
+    }
+    unsafe {
+        let _ = RegDeleteTreeW(HKEY_LOCAL_MACHINE, UNINSTALL_KEY);
+        let _ = RegDeleteKeyW(HKEY_LOCAL_MACHINE, UNINSTALL_KEY);
+        let _ = RegDeleteTreeW(HKEY_CURRENT_USER, UNINSTALL_KEY);
+        let _ = RegDeleteKeyW(HKEY_CURRENT_USER, UNINSTALL_KEY);
+    }
+    if !quiet
+        && message(
+            &format!(
+                "Sollen auch Ihre Textbausteine und Einstellungen gelöscht werden?\n\n{}\n\n„Nein“ behält sie für eine spätere Installation.",
+                crate::model::data_dir().display()
+            ),
+            MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2,
+        ) == IDYES
+    {
+        let _ = std::fs::remove_dir_all(crate::model::data_dir());
+    }
+
+    let _ = std::fs::remove_file(dir.join("LIESMICH.txt"));
+    let _ = std::fs::remove_file(dir.join("DATENSCHUTZ.md"));
+    let _ = std::fs::remove_file(dir.join("KeyCraft-Lizenz.txt"));
+    let running_from_dir = me.parent().map(|p| p == dir).unwrap_or(false);
+    if running_from_dir {
+        // A running program can't delete its own file: a hidden command does it a moment later.
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let script = format!("ping 127.0.0.1 -n 3 > nul & del /f /q \"{}\" & rmdir \"{}\"", me.display(), dir.display());
+        let _ = std::process::Command::new("cmd.exe").args(["/c", &script]).creation_flags(CREATE_NO_WINDOW).spawn();
+    } else {
+        let _ = std::fs::remove_file(dir.join("KeyCraft.exe"));
+        let _ = std::fs::remove_dir(&dir);
+    }
+    if !quiet {
+        message("KeyCraft wurde entfernt.", MB_OK | MB_ICONINFORMATION);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Install wizard
+
+#[derive(PartialEq)]
+enum Page {
+    Welcome,
+    Done(PathBuf),
+}
+
+pub struct SetupApp {
+    page: Page,
+    dir: String,
+    desktop: bool,
+    autostart: bool,
+    start_now: bool,
+    error: Option<String>,
+    /// For checking the wizard's look: save a picture after some frames and exit.
+    picture: Option<(PathBuf, u32)>,
+}
+
+impl SetupApp {
+    pub fn new(cc: &eframe::CreationContext, picture: Option<PathBuf>) -> Self {
+        cc.egui_ctx.set_visuals(egui::Visuals::light());
+        cc.egui_ctx.style_mut(|s| {
+            s.text_styles.insert(egui::TextStyle::Body, egui::FontId::proportional(14.0));
+            s.text_styles.insert(egui::TextStyle::Button, egui::FontId::proportional(14.0));
+            s.spacing.button_padding = Vec2::new(12.0, 5.0);
+        });
+        SetupApp {
+            page: Page::Welcome,
+            dir: installed_dir().unwrap_or_else(default_dir).display().to_string(),
+            desktop: true,
+            autostart: false,
+            start_now: true,
+            error: None,
+            picture: picture.map(|p| (p, 0)),
+        }
+    }
+}
+
+const ACCENT: Color32 = Color32::from_rgb(0x2B, 0x6C, 0xD9);
+
+fn logo(ui: &mut egui::Ui) {
+    let (r, _) = ui.allocate_exact_size(Vec2::splat(52.0), egui::Sense::hover());
+    let p = ui.painter();
+    p.rect_filled(r, r.width() * 0.2, ACCENT);
+    let s = r.width();
+    let at = |x: f32, y: f32| egui::pos2(r.left() + x * s, r.top() + y * s);
+    let st = egui::Stroke::new(s * 0.13, Color32::WHITE);
+    p.line_segment([at(0.335, 0.24), at(0.335, 0.76)], st);
+    p.line_segment([at(0.40, 0.53), at(0.70, 0.25)], st);
+    p.line_segment([at(0.47, 0.47), at(0.72, 0.76)], st);
+}
+
+impl eframe::App for SetupApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        egui::TopBottomPanel::top("head")
+            .frame(egui::Frame::default().fill(Color32::WHITE).inner_margin(egui::Margin::symmetric(18, 14)))
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    logo(ui);
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new(format!("KeyCraft {VERSION} – Setup")).size(20.0).strong());
+                        ui.label(RichText::new("Textbausteine für Windows · Freeware · Vollversion").color(Color32::from_gray(100)));
+                    });
+                });
+            });
+        let mut close = false;
+        let mut do_install = false;
+        egui::TopBottomPanel::bottom("buttons")
+            .frame(egui::Frame::default().fill(Color32::from_gray(240)).inner_margin(egui::Margin::symmetric(18, 10)))
+            .show(ctx, |ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| match self.page {
+                    Page::Welcome => {
+                        if ui.button("Abbrechen").clicked() {
+                            close = true;
+                        }
+                        if ui.add(egui::Button::new(RichText::new("Installieren").color(Color32::WHITE).strong()).fill(ACCENT)).clicked() {
+                            do_install = true;
+                        }
+                    }
+                    Page::Done(_) => {
+                        if ui.add(egui::Button::new(RichText::new("Fertigstellen").color(Color32::WHITE).strong()).fill(ACCENT)).clicked() {
+                            close = true;
+                        }
+                    }
+                });
+            });
+        egui::CentralPanel::default()
+            .frame(egui::Frame::default().fill(Color32::from_gray(250)).inner_margin(egui::Margin::symmetric(18, 14)))
+            .show(ctx, |ui| match &self.page {
+                Page::Welcome => {
+                    ui.label("KeyCraft wird für alle Benutzer dieses Computers installiert. Es werden keine weiteren Programme oder Laufzeitbibliotheken benötigt – alles steckt in KeyCraft.exe.");
+                    ui.add_space(4.0);
+                    if is_admin() { ui.label(RichText::new("✔ Das Setup läuft mit Administratorrechten.").color(Color32::from_rgb(0x2E, 0xA0, 0x43))); } else { ui.label(RichText::new("⚠ Ohne Administratorrechte kann nicht installiert werden.").color(Color32::from_rgb(0xC0, 0x30, 0x30))); }
+                    ui.add_space(12.0);
+                    ui.label("Zielordner:");
+                    ui.add(egui::TextEdit::singleline(&mut self.dir).desired_width(f32::INFINITY));
+                    ui.add_space(10.0);
+                    ui.checkbox(&mut self.desktop, "Verknüpfung auf dem Desktop anlegen");
+                    ui.checkbox(&mut self.autostart, "KeyCraft mit Windows starten (für alle Benutzer)");
+                    ui.label(RichText::new("Ein Eintrag im Startmenü wird immer angelegt. Entfernen geht über Einstellungen > Apps.").size(12.0).color(Color32::from_gray(110)));
+                    if let Some(e) = &self.error {
+                        ui.add_space(8.0);
+                        ui.label(RichText::new(format!("⚠ {e}")).color(Color32::from_rgb(0xC0, 0x30, 0x30)));
+                    }
+                }
+                Page::Done(path) => {
+                    ui.label(RichText::new("✔ KeyCraft wurde erfolgreich installiert.").size(16.0).color(Color32::from_rgb(0x2E, 0xA0, 0x43)));
+                    ui.add_space(8.0);
+                    ui.label(format!("Installiert in: {}", path.parent().map(|p| p.display().to_string()).unwrap_or_default()));
+                    ui.add_space(8.0);
+                    ui.label("Tipp: „mfg“ + Leertaste tippen fügt „Mit freundlichen Grüßen“ ein. Alt+Leertaste öffnet das Menü mit allen Textbausteinen.");
+                    ui.add_space(10.0);
+                    ui.checkbox(&mut self.start_now, "KeyCraft jetzt starten");
+                }
+            });
+
+        if let Some((path, frames)) = self.picture.as_mut() {
+            *frames += 1;
+            ctx.request_repaint();
+            if *frames == 60 {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(Default::default()));
+            }
+            let img = ctx.input(|i| i.events.iter().find_map(|e| match e {
+                egui::Event::Screenshot { image, .. } => Some(image.clone()),
+                _ => None,
+            }));
+            if let Some(img) = img {
+                let [w, h] = img.size;
+                let buf: Vec<u8> = img.pixels.iter().flat_map(|p| [p.r(), p.g(), p.b(), 255]).collect();
+                let _ = image::save_buffer(&*path, &buf, w as u32, h as u32, image::ColorType::Rgba8);
+                std::process::exit(0);
+            }
+            return;
+        }
+        if do_install {
+            let dir = PathBuf::from(self.dir.trim());
+            if dir.as_os_str().is_empty() {
+                self.error = Some("Bitte einen Zielordner angeben.".into());
+            } else {
+                match install(&InstallOptions { dir, desktop: self.desktop, autostart: self.autostart }) {
+                    Ok(path) => {
+                        self.error = None;
+                        self.page = Page::Done(path);
+                    }
+                    Err(e) => self.error = Some(e),
+                }
+            }
+        }
+        if close {
+            if let Page::Done(path) = &self.page {
+                if self.start_now {
+                    start_unelevated(path);
+                }
+            }
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+    }
+}
+
+pub fn run_wizard(picture: Option<PathBuf>) -> eframe::Result<()> {
+    let icon = egui::IconData { rgba: crate::shared::icon_rgba(64), width: 64, height: 64 };
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title(format!("KeyCraft {VERSION} – Setup"))
+            .with_inner_size([600.0, 420.0])
+            .with_resizable(false)
+            .with_maximize_button(false)
+            .with_icon(std::sync::Arc::new(icon)),
+        ..Default::default()
+    };
+    eframe::run_native("KeyCraft Setup", options, Box::new(move |cc| Ok(Box::new(SetupApp::new(cc, picture)))))
+}
+
+/// Shown when the window can't be created (no usable OpenGL 2.0 graphics driver).
+pub fn graphics_error(e: &str) {
+    message(
+        &format!("KeyCraft konnte sein Fenster nicht öffnen.\n\nBitte den Grafiktreiber aktualisieren (OpenGL 2.0 oder neuer wird benötigt).\n\nDetails: {e}"),
+        MB_OK | MB_ICONERROR,
+    );
+}

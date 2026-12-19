@@ -1,0 +1,61 @@
+KeyCraft 1.1 – Textbausteine für Windows
+========================================
+
+Alle Funktionen sind kostenlos und ohne Zeitlimit nutzbar.
+Voraussetzung ist Windows 10 oder 11 (64 Bit) mit OpenGL-Grafiktreiber.
+
+Installieren oder direkt starten
+--------------------------------
+Das Setup installiert KeyCraft für alle Benutzer und benötigt Administratorrechte.
+Autostart ist freiwillig. Die portable Ausgabe lässt sich nach dem Entpacken mit
+KeyCraft.exe starten. Beide Ausgaben verwenden dasselbe Windows-Benutzerprofil.
+Die Dateien sind nicht signiert. Prüfen Sie die Herkunft vor dem Start.
+
+Ausprobieren
+------------
+1. Öffnen Sie KeyCraft und danach ein leeres Dokument im Windows-Editor.
+2. Tippen Sie mfg und drücken Sie die Leertaste. Die Beispielbibliothek fügt
+   eine Grußformel ein. Ändern Sie den Namen in KeyCraft nach Ihren Wünschen.
+3. Probieren Sie #termin mit Leertaste für eine Vorlage mit Eingabefeldern.
+   Die Beispiele werden bei einer neuen Bibliothek angelegt.
+4. Über „Textbaustein“ legen Sie eine eigene Vorlage an. Beschreibung, Inhalt
+   und Kürzel eintragen. KeyCraft speichert Änderungen automatisch.
+
+Alt+Leertaste öffnet das Auswahlmenü.
+Strg+Alt+C übernimmt eine markierte Auswahl nach Bestätigung.
+F3 durchsucht die Bibliothek. Strg+N legt einen Textbaustein an.
+Belegte Tasten lassen sich in den Einstellungen ändern.
+Die Ersetzung erfolgt in anderen Programmen. In geschützten Fenstern oder bei
+höheren Berechtigungen kann Windows das Einfügen verhindern.
+
+„Makro einfügen“ bietet Datum, Uhrzeit, Cursor und Formulare an.
+Beispiel für einen persönlichen Gruß
+Hallo {#input -text Name -def Alex}, vielen Dank für die Nachricht vom {#date}.
+
+Datenschutz und Sicherung
+-------------------------
+KeyCraft erkennt Kürzel systemweit. Vor vertraulichen Eingaben „Anhalten“ wählen.
+Nicht alle Passwortfelder werden erkannt. Das Schließen des Fensters lässt die
+App normalerweise weiterlaufen. Rechtsklick auf das Symbol neben der Uhr und
+„Beenden“ beendet sie vollständig.
+
+Die Bibliothek und die Einstellungen liegen unverschlüsselt in
+%APPDATA%\KeyCraft
+Über „Exportieren“ sichern Sie Ihre Bibliothek als JSON. Importierte Ordner sind
+zunächst deaktiviert. Aktivieren Sie sie nach Prüfung per Rechtsklick.
+
+Der Verlauf ist bei jedem Start aus. Auf Wunsch bleiben kopierte Texte bis zum
+Ausschalten des Verlaufs oder Beenden im Arbeitsspeicher. Unter „Zwischenablage“
+lassen sich alte Verlaufsdateien aus Version 1.0 löschen. Statistik ist freiwillig.
+Auch ohne Verlauf nutzt KeyCraft für lange Texte die Windows-Zwischenablage.
+„Einstellungen → Allgemein → Nur tippen“ schaltet diesen automatischen Weg aus.
+Makros für die Zwischenablage und das Kopieren einer Auswahl greifen weiter darauf zu.
+Beachten Sie vor beruflicher Nutzung die Hinweise in DATENSCHUTZ.md.
+
+Deinstallation
+--------------
+Unter Windows-Einstellungen → Apps → Installierte Apps → KeyCraft deinstallieren.
+Prüfen Sie vor einer Löschbestätigung den angezeigten Datenordner. Exporte,
+Sicherungen und andere Benutzerprofile bleiben separat zu verwalten.
+Bei der portablen Version zunächst Autostart abschalten, KeyCraft beenden und
+bei Bedarf Programmdateien sowie das eigene Datenverzeichnis entfernen.
