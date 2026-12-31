@@ -1,6 +1,6 @@
 # KeyCraft
 
-[Deutsch](README.md) · **English** · [Downloads](https://github.com/DarkRuler54/KeyCraft/releases) · [Getting started](#getting-started) · [Privacy](#data-and-privacy) · [Changelog (German)](CHANGELOG.md)
+[Deutsch](README.md) · **English** · [Downloads](https://github.com/DarkRuler54/KeyCraft/releases) · [Getting started](#getting-started) · [Privacy](#data-and-privacy) · [Changelog](CHANGELOG.md)
 
 **A free text expander for Windows 10 and 11 (64-bit) with a German interface.**
 
