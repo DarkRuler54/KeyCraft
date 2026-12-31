@@ -48,11 +48,12 @@ $sourceFiles = @(
     'src/main.rs', 'src/model.rs', 'src/engine.rs', 'src/shared.rs', 'src/ui.rs',
     'src/macros.rs', 'src/forms.rs', 'src/icon.rs', 'src/setup.rs',
     'build.rs', 'Cargo.toml', 'Cargo.lock', '.cargo/config.toml', '.github/workflows/build.yml',
-    '.gitignore', 'README.md', 'LICENSE', 'LIESMICH.txt', 'CHANGELOG.md', 'make-dist.ps1',
+    '.gitignore', 'README.md', 'README.en.md', 'LICENSE', 'LIESMICH.txt', 'CHANGELOG.md', 'make-dist.ps1',
     'DATENSCHUTZ.md', 'docs/keycraft.png'
 )
-Write-KeyCraftArchive $root (Join-Path $dist "$stem-source.zip") $sourceFiles
-$checksums = foreach ($file in @($setup, $portableZip)) {
+$sourceZip = Join-Path $dist "$stem-source.zip"
+Write-KeyCraftArchive $root $sourceZip $sourceFiles
+$checksums = foreach ($file in @($setup, $portableZip, $sourceZip)) {
     $hash = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToLowerInvariant()
     "$hash  $([IO.Path]::GetFileName($file))"
 }

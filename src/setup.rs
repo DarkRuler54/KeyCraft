@@ -171,14 +171,21 @@ fn reg_read_string(root: HKEY, key: PCWSTR, name: PCWSTR) -> Option<String> {
 }
 
 /// "Mit Windows starten" for all users (HKLM Run).
-fn set_machine_autostart(on: bool, exe: &Path) {
-    unsafe {
-        if on {
-            let _ = reg_string(HKEY_LOCAL_MACHINE, RUN_KEY, w!("KeyCraft"), &format!("\"{}\" --minimized", exe.display()));
-        } else {
-            let _ = RegDeleteKeyValueW(HKEY_LOCAL_MACHINE, RUN_KEY, w!("KeyCraft"));
-        }
+fn set_machine_autostart(on: bool, exe: &Path) -> Result<(), String> {
+    if on {
+        return reg_string(HKEY_LOCAL_MACHINE, RUN_KEY, w!("KeyCraft"), &format!("\"{}\" --minimized", exe.display()));
     }
+    let status = unsafe { RegDeleteKeyValueW(HKEY_LOCAL_MACHINE, RUN_KEY, w!("KeyCraft")) };
+    if status == windows::Win32::Foundation::ERROR_FILE_NOT_FOUND { return Ok(()); }
+    status.ok().map_err(|e| format!("Autostart konnte nicht entfernt werden. {e}"))
+}
+
+pub fn machine_autostart() -> bool {
+    reg_read_string(HKEY_LOCAL_MACHINE, RUN_KEY, w!("KeyCraft")).is_some_and(|s| !s.is_empty())
+}
+
+pub fn user_autostart() -> bool {
+    reg_read_string(HKEY_CURRENT_USER, RUN_KEY, w!("KeyCraft")).is_some_and(|s| !s.is_empty())
 }
 
 fn installed_dir() -> Option<PathBuf> {
@@ -212,36 +219,66 @@ pub struct InstallOptions {
     pub autostart: bool,
 }
 
+fn validate_install_dir(dir: &Path) -> Result<(), String> {
+    if !dir.is_absolute() || dir.parent().is_none()
+        || dir.components().any(|c| matches!(c, std::path::Component::ParentDir))
+        || dir.to_string_lossy().contains('"')
+    {
+        return Err(r"Bitte einen vollständigen Zielordner angeben, z. B. C:\Programme\KeyCraft.".into());
+    }
+    if dir.exists() && !dir.is_dir() {
+        return Err("Als Ziel bitte einen Ordner statt einer Datei wählen.".into());
+    }
+    Ok(())
+}
+
+const APP_FILES: [&str; 4] = ["KeyCraft.exe", "LIESMICH.txt", "DATENSCHUTZ.md", "KeyCraft-Lizenz.txt"];
+
+fn write_app_files(dir: &Path, me: &Path) -> Result<(), String> {
+    // Stage all files first. A full drive or a locked EXE must leave the old binary intact.
+    let staging = dir.join(format!(".keycraft-install-{}", std::process::id()));
+    std::fs::create_dir(&staging).map_err(|e| format!("Temporärer Ordner konnte nicht angelegt werden. {e}"))?;
+    let result = (|| -> std::io::Result<()> {
+        std::fs::copy(me, staging.join(APP_FILES[0]))?;
+        std::fs::write(staging.join(APP_FILES[1]), README.replace("\r\n", "\n").replace('\n', "\r\n"))?;
+        std::fs::write(staging.join(APP_FILES[2]), include_str!("../DATENSCHUTZ.md"))?;
+        std::fs::write(staging.join(APP_FILES[3]), include_str!("../LICENSE"))?;
+        // Commit the executable last.
+        for file in APP_FILES.into_iter().rev() {
+            std::fs::rename(staging.join(file), dir.join(file))?;
+        }
+        Ok(())
+    })();
+    for file in APP_FILES { let _ = std::fs::remove_file(staging.join(file)); }
+    let _ = std::fs::remove_dir(&staging);
+    result.map_err(|e| format!("Installation fehlgeschlagen. Prüfen Sie den Zielordner und beenden Sie alle laufenden KeyCraft-Instanzen. {e}"))
+}
+
 /// Copies KeyCraft into the folder and registers it for all users. Needs administrator rights.
 pub fn install(opts: &InstallOptions) -> Result<PathBuf, String> {
     if !is_admin() {
         return Err("Für die Installation werden Administratorrechte benötigt.".into());
     }
     let me = std::env::current_exe().map_err(|e| e.to_string())?;
-    // An older KeyCraft that is running keeps its file locked: ask it to save and quit.
-    crate::engine::quit_running_instance();
+    validate_install_dir(&opts.dir)?;
+    let target = opts.dir.join(APP_FILES[0]);
+    let previous = installed_dir();
+    let updating = previous.as_deref() == Some(&opts.dir);
+    if !updating && APP_FILES.iter().any(|f| opts.dir.join(f).exists()) {
+        return Err("Der Zielordner enthält bereits gleichnamige Dateien. Bitte wählen Sie einen eigenen Ordner für KeyCraft.".into());
+    }
+    crate::engine::quit_running_instance()?;
     std::fs::create_dir_all(&opts.dir).map_err(|e| format!("Ordner konnte nicht angelegt werden: {e}"))?;
-    let target = opts.dir.join("KeyCraft.exe");
-    let mut last_err = String::new();
-    let mut copied = false;
-    for _ in 0..20 {
-        match std::fs::copy(&me, &target) {
-            Ok(_) => {
-                copied = true;
-                break;
-            }
-            Err(e) => {
-                last_err = e.to_string();
-                std::thread::sleep(std::time::Duration::from_millis(250));
-            }
+    // Record the destination before optional steps so an interrupted setup can be retried.
+    let first_files = write_app_files(&opts.dir, &me).and_then(|_| {
+        reg_string(HKEY_LOCAL_MACHINE, UNINSTALL_KEY, w!("InstallLocation"), &opts.dir.display().to_string())
+    });
+    if let Err(e) = first_files {
+        if !updating {
+            for file in APP_FILES { let _ = std::fs::remove_file(opts.dir.join(file)); }
         }
+        return Err(e);
     }
-    if !copied {
-        return Err(format!("KeyCraft.exe konnte nicht kopiert werden: {last_err}"));
-    }
-    let _ = std::fs::write(opts.dir.join("LIESMICH.txt"), README.replace("\r\n", "\n").replace('\n', "\r\n"));
-    let _ = std::fs::write(opts.dir.join("DATENSCHUTZ.md"), include_str!("../DATENSCHUTZ.md"));
-    let _ = std::fs::write(opts.dir.join("KeyCraft-Lizenz.txt"), include_str!("../LICENSE"));
     remove_old_user_install(&opts.dir);
 
     if let Some(lnk) = start_menu_link() {
@@ -254,9 +291,13 @@ pub fn install(opts: &InstallOptions) -> Result<PathBuf, String> {
         }
         None => {}
     }
-    set_machine_autostart(opts.autostart, &target);
-    // A per-user start entry of an earlier version would start KeyCraft from the old place.
-    crate::engine::set_autostart(false);
+    set_machine_autostart(opts.autostart, &target)?;
+    if opts.autostart {
+        crate::engine::set_autostart(false)?;
+    } else if user_autostart() {
+        // Preserve the user's explicit choice without enabling startup for other accounts.
+        reg_string(HKEY_CURRENT_USER, RUN_KEY, w!("KeyCraft"), &format!("\"{}\" --minimized", target.display()))?;
+    }
 
     let size_kb = std::fs::metadata(&target).map(|m| (m.len() / 1024) as u32).unwrap_or(0);
     let k = UNINSTALL_KEY;
@@ -264,7 +305,6 @@ pub fn install(opts: &InstallOptions) -> Result<PathBuf, String> {
     reg_string(HKEY_LOCAL_MACHINE, k, w!("DisplayVersion"), VERSION)?;
     reg_string(HKEY_LOCAL_MACHINE, k, w!("Publisher"), "KeyCraft (Freeware)")?;
     reg_string(HKEY_LOCAL_MACHINE, k, w!("DisplayIcon"), &format!("{},0", target.display()))?;
-    reg_string(HKEY_LOCAL_MACHINE, k, w!("InstallLocation"), &opts.dir.display().to_string())?;
     reg_string(HKEY_LOCAL_MACHINE, k, w!("UninstallString"), &format!("\"{}\" --uninstall", target.display()))?;
     reg_string(HKEY_LOCAL_MACHINE, k, w!("QuietUninstallString"), &format!("\"{}\" --uninstall --quiet", target.display()))?;
     reg_dword(HKEY_LOCAL_MACHINE, k, w!("EstimatedSize"), size_kb);
@@ -293,13 +333,18 @@ pub fn uninstall(quiet: bool) {
     if !quiet && message("Möchten Sie KeyCraft wirklich von diesem Computer entfernen?", MB_YESNO | MB_ICONQUESTION) != IDYES {
         return;
     }
+    let Some(dir) = installed_dir().filter(|d| validate_install_dir(d).is_ok()) else {
+        if !quiet { profile_error("Keine registrierte KeyCraft-Installation gefunden. Es wurden keine Dateien entfernt."); }
+        return;
+    };
     let me = std::env::current_exe().unwrap_or_default();
-    let dir = installed_dir().unwrap_or_else(|| me.parent().map(Path::to_path_buf).unwrap_or_default());
-
-    // A running KeyCraft (the tray program) saves and quits first.
-    crate::engine::quit_running_instance();
-    set_machine_autostart(false, &me);
-    crate::engine::set_autostart(false);
+    if let Err(e) = crate::engine::quit_running_instance()
+        .and_then(|_| set_machine_autostart(false, &me))
+        .and_then(|_| crate::engine::set_autostart(false))
+    {
+        if !quiet { profile_error(&e); }
+        return;
+    }
     for lnk in [start_menu_link(), desktop_link()].into_iter().flatten().chain(old_user_links()) {
         let _ = std::fs::remove_file(lnk);
     }
@@ -318,25 +363,37 @@ pub fn uninstall(quiet: bool) {
             MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2,
         ) == IDYES
     {
-        let _ = std::fs::remove_dir_all(crate::model::data_dir());
+        if let Err(e) = crate::model::remove_profile_files() {
+            profile_error(&format!("Profildaten konnten nicht vollständig entfernt werden. {e}"));
+        }
     }
 
     let _ = std::fs::remove_file(dir.join("LIESMICH.txt"));
     let _ = std::fs::remove_file(dir.join("DATENSCHUTZ.md"));
     let _ = std::fs::remove_file(dir.join("KeyCraft-Lizenz.txt"));
     let running_from_dir = me.parent().map(|p| p == dir).unwrap_or(false);
-    if running_from_dir {
+    if !quiet {
+        message("Die Deinstallation wird nach dem Schließen dieses Hinweises abgeschlossen.", MB_OK | MB_ICONINFORMATION);
+    }
+    if running_from_dir && me.file_name().is_some_and(|s| s.eq_ignore_ascii_case("KeyCraft.exe")) {
         // A running program can't delete its own file: a hidden command does it a moment later.
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let script = format!("ping 127.0.0.1 -n 3 > nul & del /f /q \"{}\" & rmdir \"{}\"", me.display(), dir.display());
-        let _ = std::process::Command::new("cmd.exe").args(["/c", &script]).creation_flags(CREATE_NO_WINDOW).spawn();
+        // Keep spaces and percent signs in the chosen path literal. Only the registered
+        // executable and its empty installation directory may be removed.
+        let system = known_folder(&FOLDERID_System).unwrap_or_else(|| PathBuf::from(r"C:\Windows\System32"));
+        let result = std::process::Command::new(system.join("cmd.exe"))
+            .current_dir(&system)
+            .env("KC_EXE", &me)
+            .env("KC_DIR", &dir)
+            .raw_arg(r#"/d /v:off /c "ping.exe 127.0.0.1 -n 3 > nul & del /f /q "%KC_EXE%" & rmdir "%KC_DIR%"""#)
+            .creation_flags(CREATE_NO_WINDOW).spawn();
+        if result.is_err() && !quiet {
+            profile_error("Die Programmdatei konnte nicht zum Entfernen vorgemerkt werden.");
+        }
     } else {
         let _ = std::fs::remove_file(dir.join("KeyCraft.exe"));
         let _ = std::fs::remove_dir(&dir);
-    }
-    if !quiet {
-        message("KeyCraft wurde entfernt.", MB_OK | MB_ICONINFORMATION);
     }
 }
 
@@ -370,9 +427,9 @@ impl SetupApp {
         });
         SetupApp {
             page: Page::Welcome,
-            dir: installed_dir().unwrap_or_else(default_dir).display().to_string(),
-            desktop: true,
-            autostart: false,
+            dir: if picture.is_some() { default_dir() } else { installed_dir().unwrap_or_else(default_dir) }.display().to_string(),
+            desktop: picture.is_some() || installed_dir().is_none() || desktop_link().is_some_and(|p| p.exists()),
+            autostart: picture.is_none() && machine_autostart(),
             start_now: true,
             error: None,
             picture: picture.map(|p| (p, 0)),
@@ -471,8 +528,8 @@ impl eframe::App for SetupApp {
             if let Some(img) = img {
                 let [w, h] = img.size;
                 let buf: Vec<u8> = img.pixels.iter().flat_map(|p| [p.r(), p.g(), p.b(), 255]).collect();
-                let _ = image::save_buffer(&*path, &buf, w as u32, h as u32, image::ColorType::Rgba8);
-                std::process::exit(0);
+                let saved = image::save_buffer(&*path, &buf, w as u32, h as u32, image::ColorType::Rgba8);
+                std::process::exit(if saved.is_ok() { 0 } else { 1 });
             }
             return;
         }
@@ -521,4 +578,39 @@ pub fn graphics_error(e: &str) {
         &format!("KeyCraft konnte sein Fenster nicht öffnen.\n\nBitte den Grafiktreiber aktualisieren (OpenGL 2.0 oder neuer wird benötigt).\n\nDetails: {e}"),
         MB_OK | MB_ICONERROR,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn install_requires_absolute_non_root_destination() {
+        for bad in ["", "KeyCraft", r"C:", r"C:\", r"C:\Ordner\..\Test", r#"C:\a"b"#] {
+            assert!(validate_install_dir(Path::new(bad)).is_err(), "{bad}");
+        }
+        assert!(validate_install_dir(Path::new(r"C:\Programme\Mein KeyCraft")).is_ok());
+    }
+
+    #[test]
+    fn staged_update_keeps_old_binary_on_failure_and_preserves_unrelated_files() {
+        let path = std::env::temp_dir().join(format!("KeyCraft Installtest ä {}", std::process::id()));
+        std::fs::create_dir(&path).unwrap();
+        let exe = path.join(APP_FILES[0]);
+        let own = path.join("meine Daten.txt");
+        std::fs::write(&exe, "alt").unwrap();
+        std::fs::write(&own, "behalten").unwrap();
+        assert!(write_app_files(&path, &path.join("fehlende.exe")).is_err());
+        assert_eq!(std::fs::read(&exe).unwrap(), b"alt");
+        std::fs::create_dir(path.join(APP_FILES[1])).unwrap();
+        assert!(write_app_files(&path, &own).is_err());
+        assert_eq!(std::fs::read(&exe).unwrap(), b"alt");
+        std::fs::remove_dir(path.join(APP_FILES[1])).unwrap();
+        write_app_files(&path, &own).unwrap();
+        assert_eq!(std::fs::read(&exe).unwrap(), b"behalten");
+        for name in APP_FILES { std::fs::remove_file(path.join(name)).unwrap(); }
+        assert_eq!(std::fs::read(&own).unwrap(), b"behalten");
+        std::fs::remove_file(&own).unwrap();
+        std::fs::remove_dir(path).unwrap();
+    }
 }

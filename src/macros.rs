@@ -47,7 +47,8 @@ impl Expanded {
     }
     /// Whether the text can be pasted in one go (no keys or pauses inside it).
     pub fn is_plain(&self) -> bool {
-        self.parts.iter().all(|p| matches!(p, Out::Text(_) | Out::Key(0x0D) | Out::Key(0x09)))
+        // Explicit {#TAB} and {#ENTER} are keystrokes, even above the paste threshold.
+        self.parts.iter().all(|p| matches!(p, Out::Text(_)))
     }
 }
 
@@ -144,7 +145,16 @@ pub const SHORT_TIME: &str = "hh:nn";
 /// As in Delphi, m/mm right after an hour means minutes, and letters are case-insensitive.
 pub fn format_date(fmt: &str, t: &DateTime) -> String {
     let chars: Vec<char> = fmt.chars().collect();
-    let has_ampm = fmt.to_lowercase().contains("am/pm");
+    // A quoted literal such as 'am/pm' must not switch the hour to a 12-hour clock.
+    let mut quote = None;
+    let has_ampm = fmt.char_indices().any(|(i, c)| {
+        if quote == Some(c) {
+            quote = None;
+        } else if quote.is_none() && matches!(c, '\'' | '"') {
+            quote = Some(c);
+        }
+        quote.is_none() && fmt[i..].get(..5).is_some_and(|s| s.eq_ignore_ascii_case("am/pm"))
+    });
     let mut out = String::new();
     let mut i = 0;
     let mut last_was_hour = false;
@@ -190,7 +200,7 @@ pub fn format_date(fmt: &str, t: &DateTime) -> String {
             ('n', _) => format!("{:02}", t.minute),
             ('s', 1) => t.second.to_string(),
             ('s', _) => format!("{:02}", t.second),
-            _ => std::iter::repeat(c).take(n).collect(),
+            _ => std::iter::repeat_n(c, n).collect(),
         };
         if lc == 'h' {
             last_was_hour = true;
@@ -276,8 +286,11 @@ fn option_value(mut args: &str, opt: &str) -> Option<String> {
         } else if args.starts_with('-') && args.as_bytes().get(1).is_some_and(u8::is_ascii_alphabetic) {
             ""
         } else {
-            let end = args.match_indices(" -")
-                .find(|(i, _)| args.as_bytes().get(i + 2).is_some_and(u8::is_ascii_alphabetic))
+            let end = args.match_indices(char::is_whitespace)
+                .find(|(i, ws)| {
+                    let tail = &args[i + ws.len()..];
+                    tail.starts_with('-') && tail.as_bytes().get(1).is_some_and(u8::is_ascii_alphabetic)
+                })
                 .map_or(args.len(), |(i, _)| i);
             let value = args[..end].trim_end();
             args = args[end..].trim_start();
@@ -336,7 +349,9 @@ fn parse_field(name: &str, args: &str) -> Option<Field> {
             value
         }
         FieldKind::Check { on, off } => match default {
-            Some(s) if s.eq_ignore_ascii_case(on) || s == "1" || s.eq_ignore_ascii_case("true") => on.clone(),
+            // Explicit item labels take precedence over aliases such as "1".
+            Some(s) if s.to_lowercase() == off.to_lowercase() => off.clone(),
+            Some(s) if s.to_lowercase() == on.to_lowercase() || s == "1" || s.eq_ignore_ascii_case("true") => on.clone(),
             _ => off.clone(),
         },
         _ => default.unwrap_or_default(),
@@ -345,6 +360,16 @@ fn parse_field(name: &str, args: &str) -> Option<Field> {
 }
 
 fn get_format(args: &str) -> Option<String> {
+    // In -f "Heute" dd.mm.yyyy the quote is part of the format, while
+    // -f "dd.mm.yyyy" wraps the entire argument.
+    if let Some((flag, rest)) = args.split_once(char::is_whitespace) {
+        if flag.eq_ignore_ascii_case("-f") {
+            let fmt = rest.trim();
+            if let Some((_, tail)) = fmt.strip_prefix('"').and_then(|s| s.split_once('"')) {
+                if !tail.is_empty() { return Some(fmt.to_owned()); }
+            }
+        }
+    }
     option_value(args, "-f").filter(|s| !s.is_empty())
 }
 
@@ -354,8 +379,15 @@ pub struct Context<'a> {
     pub lookup: &'a dyn Fn(&str) -> Option<String>,
 }
 
+// Check the full template before sending anything. A cycle or exceeded limit must
+// never silently turn, for instance, a complete confirmation into a partial one.
+const MAX_BYTES: usize = 4 * 1024 * 1024;
+const MAX_FIELDS: usize = 256;
+const MAX_ACTIONS: usize = 4096;
+type MacroResult<T> = Result<T, &'static str>;
+
 // Walk the same nested phrases in both passes. Collecting controls never evaluates
-// clipboard or key macros. The second pass inserts each answer as literal text.
+// the clipboard. The second pass inserts each answer as literal text.
 #[derive(Default)]
 struct Pass<'a> {
     collect: bool,
@@ -365,113 +397,182 @@ struct Pass<'a> {
     stack: Vec<String>,
     inserts: usize,
     nested_bytes: usize,
+    clipboard: Option<String>,
+    output: Output,
 }
 
-pub fn fields(content: &str, ctx: &Context) -> Vec<Field> {
+#[derive(Default)]
+struct Output {
+    expanded: Expanded,
+    cursor_set: bool,
+    bytes: usize,
+    actions: usize,
+}
+
+impl Output {
+    fn text(&mut self, s: &str) -> MacroResult<()> {
+        if s.is_empty() { return Ok(()); }
+        if s.len() > MAX_BYTES - self.bytes {
+            return Err("Die Ausgabe des Textbausteins überschreitet 4 MiB.");
+        }
+        // CF_UNICODETEXT ends at the first NUL. Do not lose the rest of an imported text.
+        if s.contains('\0') {
+            return Err("Die Ausgabe enthält ein ungültiges Nullzeichen. Bitte prüfen Sie den Textbaustein.");
+        }
+        self.bytes += s.len();
+        let normalized;
+        let s = if s.contains('\r') {
+            normalized = s.replace("\r\n", "\n").replace('\r', "\n");
+            &normalized
+        } else { s };
+        if self.cursor_set {
+            self.expanded.cursor_back += s.chars().count();
+        }
+        match self.expanded.parts.last_mut() {
+            Some(Out::Text(t)) => t.push_str(s),
+            _ => self.expanded.parts.push(Out::Text(s.to_owned())),
+        }
+        Ok(())
+    }
+
+    fn action(&mut self, part: Out, count: usize) -> MacroResult<()> {
+        self.actions += count;
+        if self.actions > MAX_ACTIONS {
+            return Err("Der Textbaustein enthält mehr als 4096 Tastendrücke und Pausen.");
+        }
+        if self.cursor_set {
+            self.expanded.cursor_back += count * part.char_len();
+        }
+        self.expanded.parts.extend(std::iter::repeat_n(part, count));
+        Ok(())
+    }
+}
+
+pub fn try_fields(content: &str, ctx: &Context) -> MacroResult<Vec<Field>> {
     let mut pass = Pass { collect: true, ..Default::default() };
-    expand_into(content, ctx, &mut Vec::new(), &mut None, &mut pass);
-    pass.fields
+    expand_into(content, ctx, &mut pass)?;
+    Ok(pass.fields)
 }
 
 pub fn expand(content: &str, ctx: &Context) -> Expanded {
-    expand_with_answers(content, ctx, &[])
+    try_expand_with_answers(content, ctx, &[]).unwrap_or_else(|message| Expanded {
+        parts: vec![Out::Text(format!("[{message}]"))], cursor_back: 0,
+    })
 }
 
-pub fn expand_with_answers(content: &str, ctx: &Context, answers: &[String]) -> Expanded {
-    let mut parts: Vec<Out> = Vec::new();
-    let mut cursor_at: Option<usize> = None;
+pub fn try_expand_with_answers(content: &str, ctx: &Context, answers: &[String]) -> MacroResult<Expanded> {
     let mut pass = Pass { answers, ..Default::default() };
-    expand_into(content, ctx, &mut parts, &mut cursor_at, &mut pass);
-    let mut e = Expanded { parts, cursor_back: 0 };
-    if let Some(first_part_after_cursor) = cursor_at {
-        e.cursor_back = e.parts[first_part_after_cursor..].iter().map(Out::char_len).sum();
-    }
-    let mut merged: Vec<Out> = Vec::new();
-    for p in e.parts.drain(..) {
-        match (merged.last_mut(), p) {
-            (Some(Out::Text(a)), Out::Text(b)) => a.push_str(&b),
-            (_, p) => merged.push(p),
+    expand_into(content, ctx, &mut pass)?;
+    Ok(pass.output.expanded)
+}
+
+// A closing brace inside a quoted label or default is literal text.
+fn macro_end(after: &str) -> Option<usize> {
+    let mut quoted = false;
+    let mut at_word = true;
+    let mut first_brace = None;
+    for (i, c) in after.char_indices() {
+        if c == '}' {
+            if !quoted { return Some(i); }
+            first_brace.get_or_insert(i);
+        } else if c == '"' && (quoted || at_word) {
+            quoted = !quoted;
         }
+        at_word = c.is_whitespace();
     }
-    e.parts = merged;
-    e
+    first_brace
 }
 
-fn push_text(parts: &mut Vec<Out>, s: &str) {
-    if !s.is_empty() {
-        parts.push(Out::Text(s.replace("\r\n", "\n")));
+fn expand_into(content: &str, ctx: &Context, pass: &mut Pass<'_>) -> MacroResult<()> {
+    if content.len() > MAX_BYTES {
+        return Err("Der Textbaustein überschreitet 4 MiB.");
     }
-}
-
-fn expand_into(content: &str, ctx: &Context, parts: &mut Vec<Out>, cursor_at: &mut Option<usize>, pass: &mut Pass<'_>) {
     let mut rest = content;
     while let Some(start) = rest.find("{#") {
         if !pass.collect {
-            push_text(parts, &rest[..start]);
+            pass.output.text(&rest[..start])?;
         }
         let after = &rest[start + 2..];
-        let Some(end) = after.find('}') else {
+        let Some(end) = macro_end(after) else {
             if !pass.collect {
-                push_text(parts, &rest[start..]);
+                pass.output.text(&rest[start..])?;
             }
-            return;
+            return Ok(());
         };
         let inner = &after[..end];
         let (name, args) = inner.split_once(char::is_whitespace).unwrap_or((inner, ""));
         let args = args.trim();
         let name = name.to_ascii_lowercase();
         if let Some(field) = parse_field(&name, args) {
+            if pass.next_answer >= MAX_FIELDS {
+                return Err("Der Textbaustein enthält mehr als 256 Formularfelder.");
+            }
             if pass.collect {
                 pass.fields.push(field);
             } else {
-                push_text(parts, pass.answers.get(pass.next_answer).unwrap_or(&field.value));
-                pass.next_answer += 1;
+                pass.output.text(pass.answers.get(pass.next_answer).unwrap_or(&field.value))?;
             }
+            pass.next_answer += 1;
         } else if matches!(name.as_str(), "insert" | "phrase") {
             // A depth cap alone cannot bound the work in a branching graph.
             let key = args.to_lowercase();
-            if pass.stack.len() < 8 && pass.inserts < 256 && !pass.stack.contains(&key) {
-                pass.inserts += 1;
-                if let Some(text) = (ctx.lookup)(args) {
-                    if pass.nested_bytes + text.len() <= 4 * 1024 * 1024 {
-                        pass.nested_bytes += text.len();
-                        pass.stack.push(key);
-                        expand_into(&text, ctx, parts, cursor_at, pass);
-                        pass.stack.pop();
-                    }
-                }
+            if pass.stack.contains(&key) {
+                return Err("Zirkelverweis in der Vorlage. Prüfen Sie die {#insert}-Verweise.");
             }
+            if pass.stack.len() >= 8 || pass.inserts >= 256 {
+                return Err("Die Vorlage überschreitet 8 Verschachtelungsebenen oder 256 Verweise.");
+            }
+            pass.inserts += 1;
+            let text = (ctx.lookup)(args).ok_or("Ein mit {#insert} verknüpfter Textbaustein fehlt oder ist deaktiviert.")?;
+            if text.len() > MAX_BYTES - pass.nested_bytes {
+                return Err("Die verknüpften Textbausteine überschreiten zusammen 4 MiB.");
+            }
+            pass.nested_bytes += text.len();
+            pass.stack.push(key);
+            expand_into(&text, ctx, pass)?;
+            pass.stack.pop();
         } else if !pass.collect {
+            let out = &mut pass.output;
             match name.as_str() {
-                "date" => push_text(parts, &format_date(&get_format(args).unwrap_or_else(|| SHORT_DATE.into()), &ctx.now)),
-                "time" => push_text(parts, &format_date(&get_format(args).unwrap_or_else(|| SHORT_TIME.into()), &ctx.now)),
+                "date" => out.text(&format_date(&get_format(args).unwrap_or_else(|| SHORT_DATE.into()), &ctx.now))?,
+                "time" => out.text(&format_date(&get_format(args).unwrap_or_else(|| SHORT_TIME.into()), &ctx.now))?,
                 "datetime" => match args {
-                    "-d" => push_text(parts, &ctx.now.day_of_year().to_string()),
-                    "-w" => push_text(parts, &ctx.now.week_of_year().to_string()),
+                    "-d" | "-D" => out.text(&ctx.now.day_of_year().to_string())?,
+                    "-w" | "-W" => out.text(&ctx.now.week_of_year().to_string())?,
                     _ => {
                         let f = get_format(args).unwrap_or_else(|| format!("{SHORT_DATE} {SHORT_TIME}"));
-                        push_text(parts, &format_date(&f, &ctx.now));
+                        out.text(&format_date(&f, &ctx.now))?;
                     }
                 },
-                "insertclipboard" | "clipboard" => push_text(parts, &(ctx.clipboard)()),
-                "cursor" => *cursor_at = Some(parts.len()),
-                "sleep" => parts.push(Out::Sleep(args.parse().unwrap_or(0).min(60_000))),
+                "insertclipboard" | "clipboard" => out.text(pass.clipboard.get_or_insert_with(ctx.clipboard))?,
+                "cursor" => {
+                    out.cursor_set = true;
+                    out.expanded.cursor_back = 0;
+                }
+                "sleep" => {
+                    let ms = args.parse::<u64>().ok().filter(|n| *n <= 60_000)
+                        .ok_or("Bitte geben Sie bei {#sleep} 0 bis 60000 Millisekunden an.")?;
+                    out.action(Out::Sleep(ms), 1)?;
+                }
                 other => match key_vk(other) {
                     Some(vk) => {
-                        let times: usize = args.parse().unwrap_or(1).clamp(1, 100);
-                        for _ in 0..times {
-                            parts.push(Out::Key(vk));
-                        }
+                        // Never turn a malformed {#DELETE 0} or {#ENTER ...} into a real key.
+                        let times = if args.is_empty() { 1 } else {
+                            args.parse::<usize>().ok().filter(|n| (1..=100).contains(n))
+                                .ok_or("Bitte geben Sie für eine Taste 1 bis 100 Wiederholungen an.")?
+                        };
+                        out.action(Out::Key(vk), times)?;
                     }
-                    None => push_text(parts, &rest[start..start + 2 + end + 1]),
+                    None => out.text(&rest[start..start + 2 + end + 1])?,
                 },
             }
         }
         rest = &after[end + 1..];
     }
     if !pass.collect {
-        push_text(parts, rest);
+        pass.output.text(rest)?;
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -503,14 +604,14 @@ mod tests {
             lookup: &|name| (name == "name").then(|| r#"{#formeditbox -text "Name -def privat" -def "Max Müller"}"#.into()),
         };
         let text = "{#formcombobox -text Anrede -items Hallo|Guten Tag -def Guten Tag} {#insert name}{#cursor}{#formmemo -text Gruß}";
-        let f = fields(&format!("{{#insertclipboard}}{text}"), &ctx);
+        let f = try_fields(&format!("{{#insertclipboard}}{text}"), &ctx).unwrap();
         assert_eq!(f.len(), 3);
         assert_eq!(f[0].kind, FieldKind::Combo(vec!["Hallo".into(), "Guten Tag".into()]));
         assert_eq!(f[1].label, "Name -def privat");
         assert_eq!(f[2].kind, FieldKind::MultiLine);
         assert_eq!(expand(text, &ctx).plain(), "Guten Tag Max Müller");
         let answers = ["Hallo".into(), "{#ENTER}{#insertclipboard}".into(), "\nGrüße".into()];
-        let e = expand_with_answers(text, &ctx, &answers);
+        let e = try_expand_with_answers(text, &ctx, &answers).unwrap();
         assert_eq!(e.plain(), "Hallo {#ENTER}{#insertclipboard}\nGrüße");
         assert_eq!(e.parts.len(), 1);
         assert_eq!(e.cursor_back, 6);
@@ -521,8 +622,10 @@ mod tests {
         let ctx = Context { now: DateTime::default(), clipboard: &String::new, lookup: &|_| None };
         let text = "{#formradiogroup -items Rot|Blau} {#formcheckbox -items Ja|Nein} {#formcheckbox -def 1}";
         assert_eq!(expand(text, &ctx).plain(), "Rot Nein Ja");
-        assert_eq!(fields("{#input -single -text Ort -def Köln}", &ctx)[0].value, "Köln");
-        assert_eq!(fields("{#forminput　-text Ort}", &ctx)[0].label, "Ort");
+        assert_eq!(try_fields("{#input -single -text Ort -def Köln}", &ctx).unwrap()[0].value, "Köln");
+        assert_eq!(try_fields("{#forminput　-text Ort}", &ctx).unwrap()[0].label, "Ort");
+        assert_eq!(expand("{#formcheckbox -items 0|1 -def 1}", &ctx).plain(), "1");
+        assert_eq!(expand("{#formcheckbox -items Überweisung|Bar -def überweisung}", &ctx).plain(), "Überweisung");
     }
 
     #[test]
@@ -533,9 +636,122 @@ mod tests {
             Some(if s == "loop" { "{#insert loop}{#input}".into() } else { "x".into() })
         };
         let ctx = Context { now: DateTime::default(), clipboard: &String::new, lookup: &lookup };
-        assert_eq!(fields("{#insert loop}", &ctx).len(), 1);
+        assert!(try_fields("{#insert loop}", &ctx).is_err());
         assert_eq!(calls.replace(0), 1);
-        assert_eq!(expand(&"{#insert a}".repeat(500), &ctx).char_len(), 256);
+        assert_eq!(expand(&"{#insert a}".repeat(256), &ctx).char_len(), 256);
+        assert_eq!(calls.replace(0), 256);
+        assert!(try_expand_with_answers(&"{#insert a}".repeat(500), &ctx, &[]).is_err());
         assert_eq!(calls.get(), 256);
+    }
+
+    #[test]
+    fn quoted_defaults_and_multiline_options_remain_literal() {
+        let ctx = Context { now: DateTime::default(), clipboard: &String::new, lookup: &|_| None };
+        let text = "{#input -text \"Firma } -def\"　-def \"{#DATE}\"}\n{#formcombobox -text Ort\t-items Köln|München\r\n-def München}";
+        let fields = try_fields(text, &ctx).unwrap();
+        assert_eq!(fields[0].label, "Firma } -def");
+        assert_eq!(fields[0].value, "{#DATE}");
+        assert_eq!(fields[1].label, "Ort");
+        assert_eq!(fields[1].value, "München");
+        assert_eq!(expand(text, &ctx).plain(), "{#DATE}\nMünchen");
+    }
+
+    #[test]
+    fn explicit_keys_stay_keys_even_for_long_snippets() {
+        let ctx = Context { now: DateTime::default(), clipboard: &String::new, lookup: &|_| None };
+        let long = "Längerer Text ".repeat(20);
+        for key in ["{#ENTER}", "{#TAB 2}"] {
+            assert!(!expand(&format!("{long}{key}"), &ctx).is_plain());
+        }
+        assert!(expand(&format!("{long}\n\t"), &ctx).is_plain());
+    }
+
+    #[test]
+    fn invalid_counts_do_not_trigger_accidental_keystrokes() {
+        let ctx = Context { now: DateTime::default(), clipboard: &String::new, lookup: &|_| None };
+        for invalid in ["{#DELETE 0}", "{#ENTER -2}", "{#BKSP xx}", "{#TAB 101}", "{#sleep 0,5}", "{#sleep 60001}"] {
+            assert!(try_expand_with_answers(invalid, &ctx, &[]).is_err(), "{invalid}");
+        }
+        assert_eq!(expand("{#TAB 100}{#sleep 60000}{#ENTER}", &ctx).parts.len(), 102);
+    }
+
+    #[test]
+    fn all_clipboard_references_use_one_snapshot() {
+        let reads = std::cell::Cell::new(0);
+        let clip = || {
+            reads.set(reads.get() + 1);
+            format!("Inhalt {}", reads.get())
+        };
+        let ctx = Context {
+            now: DateTime::default(), clipboard: &clip, lookup: &|_| Some("{#clipboard}".into()),
+        };
+        let text = "{#insertclipboard} / {#insert Adresse} / {#clipboard}";
+        assert!(try_fields(text, &ctx).unwrap().is_empty());
+        assert_eq!(reads.get(), 0);
+        assert_eq!(expand(text, &ctx).plain(), "Inhalt 1 / Inhalt 1 / Inhalt 1");
+        assert_eq!(reads.get(), 1);
+    }
+
+    #[test]
+    fn missing_references_and_limits_abort_instead_of_truncating() {
+        let ctx = Context {
+            now: DateTime::default(), clipboard: &|| "x".repeat(MAX_BYTES / 2), lookup: &|_| None,
+        };
+        assert!(try_fields("Hallo {#insert fehlt},", &ctx).is_err());
+        assert!(try_expand_with_answers("Hallo {#insert fehlt},", &ctx, &[]).is_err());
+        assert!(try_expand_with_answers("Anfang\0Ende", &ctx, &[]).is_err());
+        assert_eq!(try_fields(&"{#input}".repeat(MAX_FIELDS), &ctx).unwrap().len(), MAX_FIELDS);
+        assert!(try_fields(&"{#input}".repeat(MAX_FIELDS + 1), &ctx).is_err());
+        assert!(try_expand_with_answers(&"{#TAB 100}".repeat(41), &ctx, &[]).is_err());
+        assert!(try_expand_with_answers("{#clipboard} {#clipboard}", &ctx, &[]).is_err());
+    }
+
+    #[test]
+    fn dates_cover_leap_day_year_boundaries_and_literal_clock_labels() {
+        for (year, month, day, weekday, ordinal, week) in [
+            (2020, 12, 31, 4, 366, 53), (2021, 1, 1, 5, 1, 53), (2021, 1, 4, 1, 4, 1),
+            (2024, 2, 29, 4, 60, 9), (2024, 12, 30, 1, 365, 1), (2026, 12, 31, 4, 365, 53),
+        ] {
+            let now = DateTime { year, month, day, weekday, hour: 21, minute: 5, ..Default::default() };
+            let ctx = Context { now, clipboard: &String::new, lookup: &|_| None };
+            assert_eq!(expand("{#DATETIME -D} / {#datetime -W}", &ctx).plain(), format!("{ordinal} / {week}"));
+            assert_eq!(format_date("hh:mm 'am/pm'", &now), "21:05 am/pm");
+            assert_eq!(format_date("hh:mm AM/PM", &now), "09:05 pm");
+            assert_eq!(expand(r#"{#datetime -f "Heute" hh:nn}"#, &ctx).plain(), "Heute 21:05");
+            assert_eq!(expand(r#"{#datetime -f "hh:nn"}"#, &ctx).plain(), "21:05");
+        }
+    }
+
+    #[test]
+    fn calendar_matches_day_by_day_over_one_gregorian_cycle() {
+        // Start on Saturday, 1 Jan 2000, ISO week 52. Increment on Mondays.
+        // Week one starts on the Monday between 29 December and 4 January.
+        let (mut weekday, mut week) = (6, 52);
+        for year in 2000..2400 {
+            let feb = if year % 4 == 0 && !matches!(year, 2100 | 2200 | 2300) { 29 } else { 28 };
+            let mut ordinal = 0;
+            for (index, days) in [31, feb, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31].into_iter().enumerate() {
+                let month = index as u32 + 1;
+                for day in 1..=days {
+                    if weekday == 1 {
+                        week = if (month == 1 && day <= 4) || (month == 12 && day >= 29) { 1 } else { week + 1 };
+                    }
+                    ordinal += 1;
+                    let date = DateTime { year, month, day, weekday, ..Default::default() };
+                    assert_eq!((date.day_of_year(), date.week_of_year()), (ordinal, week), "{date:?}");
+                    weekday = (weekday + 1) % 7;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn last_cursor_counts_normalized_newlines_and_answers() {
+        let ctx = Context { now: DateTime::default(), clipboard: &String::new, lookup: &|_| None };
+        let text = "{#cursor}Hallo {#cursor}{#formmemo}{#sleep 10}{#TAB 2}";
+        let e = try_expand_with_answers(text, &ctx, &["Ö\r\n🙂\rZ".into()]).unwrap();
+        assert_eq!(e.plain(), "Hallo Ö\n🙂\nZ\t\t");
+        assert_eq!(e.cursor_back, 7);
+        assert_eq!(e.char_len(), 13);
     }
 }

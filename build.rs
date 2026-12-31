@@ -27,7 +27,7 @@ fn main() {
         &manifest_path,
         r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
-  <assemblyIdentity type="win32" name="KeyCraft" version="1.1.0.0"/>
+  <assemblyIdentity type="win32" name="KeyCraft" version="KEYCRAFT_VERSION.0"/>
   <description>KeyCraft</description>
   <dependency><dependentAssembly>
     <assemblyIdentity type="win32" name="Microsoft.Windows.Common-Controls" version="6.0.0.0"
@@ -44,7 +44,7 @@ fn main() {
     <supportedOS Id="{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}"/>
   </application></compatibility>
 </assembly>
-"#,
+"#.replace("KEYCRAFT_VERSION", env!("CARGO_PKG_VERSION")),
     )
     .unwrap();
 

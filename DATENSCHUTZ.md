@@ -1,4 +1,4 @@
-# Datenschutz bei KeyCraft 1.1
+# Datenschutz bei KeyCraft 1.1.1
 
 **Kann ich KeyCraft DSGVO-konform einsetzen?** Das ist je nach Nutzung möglich. Eine pauschale
 Bestätigung gibt es für diese Version nicht. Hier steht, welche Daten die App verarbeitet und
@@ -23,7 +23,7 @@ die IT-Verwaltung können Daten unabhängig von KeyCraft verarbeiten.
 
 ## So schützt du vertrauliche Eingaben
 
-1. **Vor sensiblen Eingaben auf Anhalten klicken.** KeyCraft überspringt erkannte klassische Windows-Passwortfelder.
+1. **Vor sensiblen Eingaben auf Anhalten klicken.** KeyCraft überspringt erkannte klassische Windows-Passwortfelder und entsprechend gekennzeichnete Windows-Forms-Textfelder.
    Browser, eigene Bedienelemente und entfernte Desktops können solche Felder anders darstellen.
    Verlasse dich deshalb nicht auf die automatische Erkennung. Die Erkennung nutzt den
    [Windows-Stil für Passwortfelder](https://learn.microsoft.com/en-us/windows/win32/controls/edit-control-styles).
@@ -57,7 +57,7 @@ noch Kopien im Zielprogramm.
 - Für einen vollständigen lokalen Neustart KeyCraft über das Symbol neben der Uhr **beenden**.
   Öffne mit **Win+R** den Ordner `%APPDATA%\KeyCraft`. Prüfe vor dem Löschen, ob du noch eine Sicherung brauchst.
   Dort können neben den JSON-Dateien auch temporäre Dateien liegen. Das gilt auch für die portable Version.
-- Der Deinstallationsassistent fragt nach dem Entfernen der Daten. Prüfe den angezeigten Profilordner,
+- Der Deinstallationsassistent fragt nach dem Entfernen der Daten. Bei Zustimmung entfernt er die vier bekannten JSON-Profildateien und ihre temporären Kopien. Andere Dateien und Unterordner bleiben erhalten. Prüfe den angezeigten Profilordner,
   insbesondere bei einem abweichenden Administratorkonto. Andere Benutzerprofile, Exporte, Backups,
   Windows-Verlauf und bereits versendete Texte musst du getrennt berücksichtigen.
   Normales Löschen ist keine Garantie für eine forensisch sichere Löschung.

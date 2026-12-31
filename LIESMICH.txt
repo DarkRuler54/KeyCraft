@@ -1,4 +1,4 @@
-KeyCraft 1.1 – Textbausteine für Windows
+KeyCraft 1.1.1 – Textbausteine für Windows
 ========================================
 
 Alle Funktionen sind kostenlos und ohne Zeitlimit nutzbar.
@@ -27,6 +27,14 @@ F3 durchsucht die Bibliothek. Strg+N legt einen Textbaustein an.
 Belegte Tasten lassen sich in den Einstellungen ändern.
 Die Ersetzung erfolgt in anderen Programmen. In geschützten Fenstern oder bei
 höheren Berechtigungen kann Windows das Einfügen verhindern.
+
+Vor einem Update die Bibliothek über „Exportieren“ sichern. Bei einem Wechsel von
+1.0 bleiben eigene Bausteine erhalten. Neue Beispiele erscheinen nur beim ersten
+Start ohne Bibliothek. Der im Setup angezeigte Autostart gilt für alle Konten.
+
+Falls ein Formular im Hintergrund erscheint, zuerst KeyCraft in der Taskleiste
+anklicken und die Felder dort ausfüllen. Weitertippen im Zielprogramm bricht die
+Anfrage ab. Das Kürzel bleibt dann im Eingabefeld.
 
 „Makro einfügen“ bietet Datum, Uhrzeit, Cursor und Formulare an.
 Beispiel für einen persönlichen Gruß

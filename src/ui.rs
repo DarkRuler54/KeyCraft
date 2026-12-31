@@ -69,6 +69,7 @@ pub struct KeyCraftApp {
     sentence_text: String,
     focus_description: bool,
     old_history: bool,
+    machine_autostart: bool,
     selection: Option<String>,
     form: Option<(crate::forms::Form, crate::shared::FormRequest)>,
 }
@@ -138,6 +139,19 @@ fn egui_key_to_vk(k: Key) -> Option<u32> {
     Some(v)
 }
 
+fn insert_macro(ctx: &egui::Context, id: egui::Id, text: &mut String, code: &str) {
+    use egui::text::{CCursor, CCursorRange};
+    let mut state = egui::TextEdit::load_state(ctx, id).unwrap_or_default();
+    let n = text.chars().count();
+    let range = state.cursor.char_range().map(|r| r.primary.index.min(r.secondary.index)..r.primary.index.max(r.secondary.index)).unwrap_or(n..n);
+    let at = |i| text.char_indices().nth(i).map_or(text.len(), |(byte, _)| byte);
+    text.replace_range(at(range.start)..at(range.end), code);
+    let after = CCursor::new(range.start.min(n) + code.chars().count());
+    state.cursor.set_char_range(Some(CCursorRange::one(after)));
+    state.store(ctx, id);
+    ctx.memory_mut(|m| m.request_focus(id));
+}
+
 fn today() -> String {
     crate::macros::DateTime::now().day_key()
 }
@@ -173,6 +187,19 @@ impl KeyCraftApp {
                 }
             }
         }
+        let mut app = Self::from_shared(sh, screenshot, start_hidden);
+        #[cfg(windows)]
+        if app.screenshot.is_none() {
+            app.machine_autostart = crate::setup::machine_autostart();
+            app.settings.autostart = crate::setup::user_autostart();
+            if let Ok(mut settings) = app.sh.settings.write() {
+                settings.autostart = app.settings.autostart;
+            }
+        }
+        app
+    }
+
+    fn from_shared(sh: Arc<Shared>, screenshot: Option<PathBuf>, start_hidden: bool) -> Self {
         let lib = sh.lib.read().unwrap().clone();
         let settings = sh.settings.read().unwrap().clone();
         let first_folder = None;
@@ -202,6 +229,7 @@ impl KeyCraftApp {
             pending: None,
             rename: None,
             message: None,
+            machine_autostart: false,
             old_history: screenshot.is_none() && model::has_old_history(),
             selection: None,
             form: None,
@@ -257,8 +285,8 @@ impl KeyCraftApp {
     fn new_phrase(&mut self, content: String) {
         let folder = match self.folder.filter(|f| self.lib.folder(*f).is_some()) {
             Some(f) => f,
-            None => match self.lib.children(None).first() {
-                Some(f) => *f,
+            None => match self.lib.children(None).into_iter().find(|f| self.lib.folder_active(*f)) {
+                Some(f) => f,
                 None => {
                     let id = self.lib.new_id();
                     self.lib.folders.push(Folder { id, name: "Allgemein".into(), parent: None, enabled: true });
@@ -294,6 +322,12 @@ impl KeyCraftApp {
     }
 
     fn new_folder(&mut self, parent: Option<u64>) {
+        if let Err(e) = self.lib.check_new_folder(parent) {
+            self.message = Some(e);
+            return;
+        }
+        self.view = View::Phrases;
+        self.search.clear();
         let id = self.lib.new_id();
         self.lib.folders.push(Folder { id, name: "Neuer Ordner".into(), parent, enabled: true });
         self.folder = Some(id);
@@ -303,6 +337,7 @@ impl KeyCraftApp {
     }
 
     fn duplicate(&mut self) {
+        if self.view != View::Phrases { return; }
         if let Some(p) = self.phrase.and_then(|id| self.lib.phrase(id).cloned()) {
             let mut n = p.clone();
             n.id = self.lib.new_id();
@@ -310,6 +345,9 @@ impl KeyCraftApp {
             n.autotext.clear();
             n.hotkey = Hotkey::default();
             self.phrase = Some(n.id);
+            self.search.clear();
+            self.folder = Some(n.folder);
+            self.focus_description = true;
             self.lib.phrases.push(n);
             self.lib_changed();
         }
@@ -333,8 +371,15 @@ impl KeyCraftApp {
                     || p.autotext.to_lowercase().contains(&q)
             })
             .collect();
-        v.sort_by_key(|p| p.description.to_lowercase());
+        v.sort_by_cached_key(|p| p.description.to_lowercase());
         v.into_iter().map(|p| p.id).collect()
+    }
+
+    fn sync_search_selection(&mut self) {
+        let ids = self.visible_phrases();
+        if !self.phrase.is_some_and(|id| ids.contains(&id)) {
+            self.phrase = ids.first().copied();
+        }
     }
 
     fn import(&mut self) {
@@ -342,27 +387,14 @@ impl KeyCraftApp {
         if let Some(path) = crate::engine::open_dialog(self.sh.main_hwnd.load(Ordering::SeqCst)) {
             match model::import_library(&path) {
                 Ok(other) => {
-                    let root = self.lib.new_id();
-                    self.lib.folders.push(Folder { id: root, name: format!("Import {}", today()), parent: None, enabled: false });
-                    let mut map = std::collections::HashMap::new();
-                    for f in &other.folders {
-                        map.insert(f.id, self.lib.new_id());
-                    }
-                    for f in &other.folders {
-                        self.lib.folders.push(Folder {
-                            id: map[&f.id],
-                            name: f.name.clone(),
-                            parent: Some(f.parent.and_then(|p| map.get(&p).copied()).unwrap_or(root)),
-                            enabled: f.enabled,
-                        });
-                    }
                     let count = other.phrases.len();
-                    for p in other.phrases {
-                        let mut n = p.clone();
-                        n.id = self.lib.new_id();
-                        n.folder = map.get(&p.folder).copied().unwrap_or(root);
-                        self.lib.phrases.push(n);
-                    }
+                    let root = match self.lib.merge_import(other, format!("Import {}", today())) {
+                        Ok(id) => id,
+                        Err(e) => {
+                            self.message = Some(format!("Import fehlgeschlagen: {e}"));
+                            return;
+                        }
+                    };
                     self.folder = Some(root);
                     self.view = View::Phrases;
                     self.search.clear();
@@ -386,9 +418,10 @@ impl KeyCraftApp {
     }
 
     fn delete_selected(&mut self) {
+        if self.view != View::Phrases { return; }
         if let Some(p) = self.phrase {
             self.pending = Some(Pending::DeletePhrase(p));
-        } else if let Some(f) = self.folder {
+        } else if let Some(f) = self.folder.filter(|_| self.search.trim().is_empty()) {
             self.pending = Some(Pending::DeleteFolder(f));
         }
     }
@@ -397,6 +430,11 @@ impl KeyCraftApp {
 
     fn handle_capture(&mut self, ctx: &egui::Context) {
         let Some(target) = self.capture else { return };
+        // A click outside the capture button or a task switch cancels recording.
+        if ctx.input(|i| !i.focused || i.pointer.any_pressed()) {
+            self.capture = None;
+            return;
+        }
         let mut got: Option<Option<Hotkey>> = None;
         ctx.input_mut(|i| {
             let events = i.events.clone();
@@ -422,6 +460,14 @@ impl KeyCraftApp {
                 }
             });
             let Some(hk) = result else { return };
+            if !hk.ctrl && !hk.alt && !hk.win && !(0x70..=0x7B).contains(&hk.vk) {
+                self.message = Some("Bitte Strg oder Alt mit einer Taste kombinieren oder eine Funktionstaste verwenden. Sonst wäre die Taste in anderen Programmen gesperrt.".into());
+                return;
+            }
+            if self.hotkey_conflict(target, hk) {
+                self.message = Some(format!("{} wird in KeyCraft bereits verwendet. Die bisherige Belegung bleibt erhalten.", hk.label()));
+                return;
+            }
             match target {
                 Capture::Phrase(id) => {
                     if let Some(p) = self.lib.phrase_mut(id) {
@@ -439,6 +485,14 @@ impl KeyCraftApp {
                 }
             }
         }
+    }
+
+    fn hotkey_conflict(&self, target: Capture, hk: Hotkey) -> bool {
+        (target != Capture::Popup && self.settings.popup_hotkey == hk)
+            || (target != Capture::NewPhrase && self.settings.new_phrase_hotkey == hk)
+            || self.lib.phrases.iter().any(|p| {
+                target != Capture::Phrase(p.id) && p.hotkey == hk && self.lib.phrase_active(p)
+            })
     }
 
     fn hotkey_button(&mut self, ui: &mut egui::Ui, target: Capture, current: Hotkey) -> bool {
@@ -466,7 +520,8 @@ impl KeyCraftApp {
         let mut action: Option<&'static str> = None;
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
-            let groups: Vec<(&str, Vec<(&str, &str, &str, &'static str)>)> = vec![
+            type Button = (&'static str, &'static str, &'static str, &'static str);
+            let groups: Vec<(&str, Vec<Button>)> = vec![
                 ("Neu", vec![
                     ("📄", "Textbaustein", "Neuen Textbaustein anlegen (Strg+N)", "new"),
                     ("📁", "Ordner", "Neuen Ordner anlegen", "folder"),
@@ -494,7 +549,13 @@ impl KeyCraftApp {
                 ui.vertical(|ui| {
                     ui.horizontal(|ui| {
                         for (icon, label, tip, act) in &buttons {
-                            if big_button(ui, icon, label, tip) {
+                            let available = match *act {
+                                "dup" => self.view == View::Phrases && self.phrase.is_some(),
+                                "delete" => self.view == View::Phrases && (self.phrase.is_some()
+                                    || (self.folder.is_some() && self.search.trim().is_empty())),
+                                _ => true,
+                            };
+                            if big_button(ui, icon, label, tip, available) {
                                 action = Some(act);
                             }
                         }
@@ -574,10 +635,16 @@ impl KeyCraftApp {
         }).inner;
         if self.focus_search {
             search.request_focus();
+            let mut state = egui::TextEdit::load_state(ui.ctx(), search.id).unwrap_or_default();
+            state.cursor.set_char_range(Some(egui::text::CCursorRange::two(
+                egui::text::CCursor::new(0), egui::text::CCursor::new(self.search.chars().count())
+            )));
+            state.store(ui.ctx(), search.id);
             self.focus_search = false;
         }
-        if search.changed() && !self.search.is_empty() {
+        if search.changed() {
             self.view = View::Phrases;
+            self.sync_search_selection();
         }
         ui.add_space(6.0);
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
@@ -624,9 +691,10 @@ impl KeyCraftApp {
     fn folder_header(&mut self, ui: &mut egui::Ui, fid: u64) {
         let Some(f) = self.lib.folder(fid).cloned() else { return };
         if let Some((_, name)) = self.rename.as_mut().filter(|(r, _)| *r == fid) {
-            let r = ui.add(egui::TextEdit::singleline(name).desired_width(140.0));
-            r.request_focus();
-            if r.lost_focus() || ui.input(|i| i.key_pressed(Key::Enter)) {
+            let r = ui.add(egui::TextEdit::singleline(name).id_salt(("rename", fid)).desired_width(140.0));
+            if ui.input(|i| i.key_pressed(Key::Escape)) {
+                self.rename = None;
+            } else if r.lost_focus() || ui.input(|i| i.key_pressed(Key::Enter)) {
                 let new_name = name.trim().to_string();
                 if let Some(f) = self.lib.folders.iter_mut().find(|f| f.id == fid) {
                     if !new_name.is_empty() {
@@ -635,6 +703,8 @@ impl KeyCraftApp {
                 }
                 self.rename = None;
                 self.lib_changed();
+            } else {
+                r.request_focus();
             }
             return;
         }
@@ -696,7 +766,10 @@ impl KeyCraftApp {
             return;
         }
         let id = ui.make_persistent_id(("folder", fid));
-        let state = egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, true);
+        let mut state = egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, true);
+        if let Some((renaming, _)) = &self.rename {
+            if children.contains(renaming) { state.set_open(true); }
+        }
         state
             .show_header(ui, |ui| self.folder_header(ui, fid))
             .body(|ui| {
@@ -717,7 +790,7 @@ impl KeyCraftApp {
             }
         };
         ui.horizontal(|ui| {
-            ui.label(RichText::new(title).size(16.0).strong());
+            ui.add(egui::Label::new(RichText::new(title).size(16.0).strong()).truncate());
             ui.label(RichText::new(format!("({} Einträge)", ids.len())).color(MUTED));
         });
         ui.add_space(2.0);
@@ -739,14 +812,23 @@ impl KeyCraftApp {
         let uses = self.sh.stats.lock().map(|s| s.uses.clone()).unwrap_or_default();
         let mut clicked: Option<u64> = None;
         let mut ctx_action: Option<(u64, &'static str)> = None;
-        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+        egui::ScrollArea::vertical().auto_shrink([false, false])
+            .show_rows(ui, 22.0, ids.len(), |ui, rows| {
             if ids.is_empty() {
                 ui.add_space(20.0);
                 ui.vertical_centered(|ui| {
-                    ui.label(RichText::new("Keine Textbausteine. Mit „Textbaustein“ oben einen neuen anlegen.").color(MUTED));
+                    let hint = if !self.search.trim().is_empty() {
+                        "Keine Treffer. Prüfen oder leeren Sie das Suchfeld."
+                    } else if self.folder.is_some_and(|id| !self.lib.children(Some(id)).is_empty()) {
+                        "Wählen Sie links einen Unterordner, um dessen Bausteine zu sehen."
+                    } else {
+                        "Keine Textbausteine. Mit „Textbaustein“ oben einen neuen anlegen."
+                    };
+                    ui.label(RichText::new(hint).color(MUTED));
                 });
             }
-            for (row, id) in ids.iter().enumerate() {
+            for row in rows {
+                let id = &ids[row];
                 let Some(p) = self.lib.phrase(*id) else { continue };
                 let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 22.0), Sense::click());
                 let sel = self.phrase == Some(*id);
@@ -809,7 +891,13 @@ impl KeyCraftApp {
                 "copy" => {
                     if let Some(p) = self.lib.phrase(id) {
                         #[cfg(windows)]
-                        let text = crate::engine::preview_phrase(&self.lib, &p.content).plain();
+                        let text = match crate::engine::try_preview_phrase(&self.lib, &p.content) {
+                            Ok(expanded) => expanded.plain(),
+                            Err(e) => {
+                                self.message = Some(e.to_owned());
+                                return;
+                            }
+                        };
                         #[cfg(not(windows))]
                         let text = p.content.clone();
                         ui.ctx().copy_text(text);
@@ -829,10 +917,14 @@ impl KeyCraftApp {
             });
             return;
         };
+        ui.push_id(("phrase_editor", pid), |ui| self.edit_phrase(ui, pid));
+    }
+
+    fn edit_phrase(&mut self, ui: &mut egui::Ui, pid: u64) {
         let mut changed = false;
         let folder_list: Vec<(u64, String)> = {
             let mut v: Vec<(u64, String)> = self.lib.folders.iter().map(|f| (f.id, self.lib.folder_path(f.id))).collect();
-            v.sort_by(|a, b| a.1.to_lowercase().cmp(&b.1.to_lowercase()));
+            v.sort_by_cached_key(|a| a.1.to_lowercase());
             v
         };
         let preview = {
@@ -854,6 +946,11 @@ impl KeyCraftApp {
                 let r = ui.add(egui::TextEdit::singleline(&mut p.description).desired_width(ui.available_width() - 80.0));
                 if focus_desc {
                     r.request_focus();
+                    let mut state = egui::TextEdit::load_state(ui.ctx(), r.id).unwrap_or_default();
+                    state.cursor.set_char_range(Some(egui::text::CCursorRange::two(
+                        egui::text::CCursor::new(0), egui::text::CCursor::new(p.description.chars().count())
+                    )));
+                    state.store(ui.ctx(), r.id);
                 }
                 changed |= r.changed();
                 changed |= ui.checkbox(&mut p.enabled, "Aktiv").changed();
@@ -873,9 +970,10 @@ impl KeyCraftApp {
                 });
             });
         });
+        let content_id = egui::Id::new(("phrase_content", pid));
         if let Some(code) = macro_code {
             if let Some(p) = self.lib.phrase_mut(pid) {
-                p.content.push_str(code);
+                insert_macro(ui.ctx(), content_id, &mut p.content, code);
             }
             changed = true;
         }
@@ -888,6 +986,7 @@ impl KeyCraftApp {
                     let r = ui.add_sized(
                         Vec2::new(ui.available_width(), text_h - 10.0),
                         egui::TextEdit::multiline(&mut p.content)
+                            .id(content_id)
                             .frame(false)
                             .font(FontId::proportional(14.5))
                             .hint_text("Hier den Text eingeben, der eingefügt werden soll…"),
@@ -900,7 +999,7 @@ impl KeyCraftApp {
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Vorschau:").color(MUTED));
                 let one: String = pre.replace('\n', " ⏎ ").chars().take(160).collect();
-                ui.label(RichText::new(one).color(Color32::from_gray(70)).italics());
+                ui.add(egui::Label::new(RichText::new(one).color(Color32::from_gray(70)).italics()).truncate());
             });
         }
         ui.add_space(4.0);
@@ -965,9 +1064,16 @@ impl KeyCraftApp {
             if let Some(p) = self.lib.phrase_mut(pid) {
                 p.folder = f;
             }
+            self.folder = Some(f);
+            self.search.clear();
             changed = true;
         }
         if changed {
+            // Keep the edited entry visible even when the change removes the search hit.
+            if !self.search.trim().is_empty() && !self.visible_phrases().contains(&pid) {
+                self.folder = self.lib.phrase(pid).map(|p| p.folder);
+                self.search.clear();
+            }
             self.lib_changed();
         }
     }
@@ -1049,7 +1155,7 @@ impl KeyCraftApp {
             }
         }
         if let Some(t) = to_phrase {
-            self.new_phrase(t);
+            self.selection = Some(t);
         }
     }
 
@@ -1087,7 +1193,9 @@ impl KeyCraftApp {
                 match self.settings_tab {
                     0 => {
                         changed |= ui.checkbox(&mut s.enabled, "KeyCraft ist aktiv (Autotexte und Tastenkürzel)").changed();
-                        if ui.checkbox(&mut s.autostart, "Mit Windows starten").changed() {
+                        if self.machine_autostart {
+                            ui.label("Autostart für alle Benutzer aktiv. Zum Ändern das Setup erneut öffnen.");
+                        } else if ui.checkbox(&mut s.autostart, "Mit Windows starten").changed() {
                             changed = true;
                             autostart_changed = true;
                         }
@@ -1255,13 +1363,14 @@ impl KeyCraftApp {
             self.settings.new_phrase_hotkey = Hotkey::default();
             changed = true;
         }
-        if changed {
-            self.settings_changed();
-        }
         if autostart_changed && self.screenshot.is_none() {
             #[cfg(windows)]
-            crate::engine::set_autostart(self.settings.autostart);
+            if let Err(e) = crate::engine::set_autostart(self.settings.autostart) {
+                self.settings.autostart = crate::setup::user_autostart();
+                self.message = Some(e);
+            }
         }
+        if changed { self.settings_changed(); }
         if !open {
             self.show_settings = false;
             self.capture = None;
@@ -1306,7 +1415,8 @@ impl KeyCraftApp {
             ui.add_space(8.0);
             ui.label(RichText::new("Am häufigsten benutzt").strong());
             let mut top: Vec<(u64, u64)> = stats.uses.iter().map(|(k, v)| (*k, *v)).collect();
-            top.sort_by(|a, b| b.1.cmp(&a.1));
+            top.retain(|(id, _)| self.lib.phrase(*id).is_some());
+            top.sort_by_key(|a| std::cmp::Reverse(a.1));
             if top.is_empty() {
                 ui.label(RichText::new("Noch keine Textbausteine benutzt.").color(MUTED));
             }
@@ -1377,7 +1487,9 @@ impl KeyCraftApp {
             }
         };
         let mut decided: Option<bool> = None;
-        egui::Window::new("Löschen").collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, Vec2::ZERO).show(ctx, |ui| {
+        let modal = egui::Modal::new(egui::Id::new("delete_confirmation")).show(ctx, |ui| {
+            ui.set_max_width(430.0);
+            ui.heading("Löschen");
             ui.label(text);
             ui.add_space(8.0);
             ui.horizontal(|ui| {
@@ -1389,6 +1501,7 @@ impl KeyCraftApp {
                 }
             });
         });
+        if modal.should_close() { decided = Some(false); }
         if let Some(yes) = decided {
             if yes {
                 match p {
@@ -1410,7 +1523,7 @@ impl KeyCraftApp {
                         self.phrase = None;
                     }
                 }
-                self.lib_changed();
+                if p != Pending::RemoveOldHistory { self.lib_changed(); }
             }
             self.pending = None;
         }
@@ -1419,13 +1532,15 @@ impl KeyCraftApp {
     fn message_window(&mut self, ctx: &egui::Context) {
         let Some(m) = self.message.clone() else { return };
         let mut close = false;
-        egui::Window::new("KeyCraft").collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, Vec2::ZERO).show(ctx, |ui| {
+        let modal = egui::Modal::new(egui::Id::new("keycraft_message")).show(ctx, |ui| {
+            ui.set_max_width(460.0);
+            ui.heading("KeyCraft");
             ui.label(m);
             if ui.button("OK").clicked() || ui.input(|i| i.key_pressed(Key::Escape) || i.key_pressed(Key::Enter)) {
                 close = true;
             }
         });
-        if close {
+        if close || modal.should_close() {
             self.message = None;
         }
     }
@@ -1480,17 +1595,17 @@ impl KeyCraftApp {
     }
 }
 
-fn big_button(ui: &mut egui::Ui, icon: &str, label: &str, tip: &str) -> bool {
+fn big_button(ui: &mut egui::Ui, icon: &str, label: &str, tip: &str, available: bool) -> bool {
     let text_w = ui.painter().layout_no_wrap(label.to_string(), FontId::proportional(12.0), Color32::BLACK).size().x; let size = Vec2::new((text_w + 16.0).max(64.0), 56.0);
-    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(size, if available { Sense::click() } else { Sense::hover() });
     let resp = resp.on_hover_text(tip);
-    if resp.hovered() {
+    if available && resp.hovered() {
         ui.painter().rect_filled(rect, 3.0, Color32::from_rgb(0xE3, 0xEE, 0xFC));
         ui.painter().rect_stroke(rect, 3.0, Stroke::new(1.0_f32, Color32::from_rgb(0xA8, 0xC8, 0xF0)), egui::StrokeKind::Inside);
     }
-    ui.painter().text(egui::pos2(rect.center().x, rect.top() + 20.0), Align2::CENTER_CENTER, icon, FontId::proportional(24.0), ACCENT);
-    ui.painter().text(egui::pos2(rect.center().x, rect.bottom() - 10.0), Align2::CENTER_CENTER, label, FontId::proportional(12.0), Color32::from_gray(40));
-    resp.clicked()
+    ui.painter().text(egui::pos2(rect.center().x, rect.top() + 20.0), Align2::CENTER_CENTER, icon, FontId::proportional(24.0), if available { ACCENT } else { BORDER });
+    ui.painter().text(egui::pos2(rect.center().x, rect.bottom() - 10.0), Align2::CENTER_CENTER, label, FontId::proportional(12.0), if available { Color32::from_gray(40) } else { MUTED });
+    available && resp.clicked()
 }
 
 fn paint_logo(ui: &egui::Ui, r: egui::Rect) {
@@ -1523,6 +1638,12 @@ fn setup_style(ctx: &egui::Context) {
 
 impl eframe::App for KeyCraftApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.draw(ctx);
+    }
+}
+
+impl KeyCraftApp {
+    fn draw(&mut self, ctx: &egui::Context) {
         self.frame_no += 1;
         if self.frame_no == 2 && self.start_hidden && self.screenshot.is_none() {
             #[cfg(windows)]
@@ -1559,9 +1680,18 @@ impl eframe::App for KeyCraftApp {
                 crate::engine::hide_main_window();
             }
         }
+        let capturing = self.capture.is_some();
         self.handle_capture(ctx);
-        if self.form.is_none() && self.selection.is_none() && self.capture.is_none() && self.pending.is_none() && self.message.is_none() {
-            let (f3, ctrl_n, del) = ctx.input(|i| (i.key_pressed(Key::F3), i.modifiers.ctrl && i.key_pressed(Key::N), i.key_pressed(Key::Delete)));
+        if !capturing && !self.show_settings && !self.show_stats && !self.show_about && self.rename.is_none()
+            && self.form.is_none() && self.selection.is_none() && self.capture.is_none() && self.pending.is_none() && self.message.is_none() {
+            // Windows can deliver the whole chord in a single frame, including
+            // Ctrl-up. Use the modifiers at the time of each press.
+            let (f3, ctrl_n, del) = ctx.input(|i| {
+                let pressed = |k, ctrl| i.events.iter().any(|e| matches!(e, egui::Event::Key {
+                    key, pressed: true, repeat: false, modifiers, ..
+                } if *key == k && modifiers.ctrl == ctrl && !modifiers.alt && !modifiers.shift && !modifiers.mac_cmd));
+                (pressed(Key::F3, false), pressed(Key::N, true), pressed(Key::Delete, false))
+            });
             if f3 {
                 self.focus_search = true;
             }
@@ -1594,7 +1724,7 @@ impl eframe::App for KeyCraftApp {
             egui::TopBottomPanel::bottom("editor")
                 .resizable(true)
                 .default_height(330.0)
-                .min_height(220.0)
+                .min_height(258.0)
                 .frame(egui::Frame::default().fill(PANEL_BG).inner_margin(egui::Margin::symmetric(10, 6)).stroke(Stroke::new(1.0_f32, Color32::from_gray(214))))
                 .show(ctx, |ui| {
                     if ui.available_width() < 890.0 {
@@ -1642,7 +1772,14 @@ impl eframe::App for KeyCraftApp {
         }
 
         if let Some((form, _)) = self.form.as_mut() {
-            let choice = if closing || !self.settings.enabled { Some(None) } else { form.show(ctx) };
+            #[cfg(windows)]
+            let stale = crate::engine::form_stale();
+            #[cfg(not(windows))]
+            let stale = false;
+            let choice = if closing || !self.settings.enabled || stale {
+                form.cancel(ctx);
+                Some(None)
+            } else { form.show(ctx) };
             if let Some(answers) = choice {
                 let (_, req) = self.form.take().unwrap();
                 #[cfg(windows)]
@@ -1655,5 +1792,142 @@ impl eframe::App for KeyCraftApp {
             ctx.request_repaint_after(Duration::from_millis(750));
         }
         self.handle_screenshot(ctx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::{Context, Event, Modifiers, RawInput, Rect, Pos2};
+
+    fn app() -> (Context, KeyCraftApp) {
+        let ctx = Context::default();
+        setup_style(&ctx);
+        let sh = Arc::new(Shared::new(Library::sample(), Settings::default(), Default::default(), vec![]));
+        let app = KeyCraftApp::from_shared(sh, Some("unused.png".into()), false);
+        (ctx, app)
+    }
+
+    fn frame(ctx: &Context, app: &mut KeyCraftApp, events: Vec<Event>) {
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1180.0, 760.0))),
+            events, ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| app.draw(ctx));
+    }
+
+    fn key(key: Key) -> Event {
+        Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE }
+    }
+
+    #[test]
+    fn search_no_match_cannot_delete_a_hidden_phrase_or_folder() {
+        let (ctx, mut app) = app();
+        app.folder = Some(1);
+        frame(&ctx, &mut app, vec![]);
+        frame(&ctx, &mut app, vec![key(Key::F3)]);
+        let mut release = key(Key::F3);
+        if let Event::Key { pressed, .. } = &mut release { *pressed = false; }
+        frame(&ctx, &mut app, vec![release, Event::Text("kein treffer hier".into())]);
+        assert!(app.visible_phrases().is_empty());
+        assert_eq!(app.phrase, None);
+        app.delete_selected();
+        assert!(app.pending.is_none());
+        frame(&ctx, &mut app, vec![key(Key::F3)]);
+        frame(&ctx, &mut app, vec![Event::Text("GRÜẞEN".into())]);
+        assert_eq!(app.search, "GRÜẞEN");
+        assert_eq!(app.lib.phrase(app.phrase.unwrap()).unwrap().autotext, "mfg");
+    }
+
+    #[test]
+    fn clipboard_view_keeps_hidden_library_selection_untouched() {
+        let (ctx, mut app) = app();
+        app.view = View::Clipboard;
+        let old = app.phrase.unwrap();
+        let count = app.lib.phrases.len();
+        frame(&ctx, &mut app, vec![key(Key::Delete)]);
+        app.delete_selected();
+        app.duplicate();
+        assert!(app.pending.is_none());
+        assert_eq!(app.phrase, Some(old));
+        assert_eq!(app.lib.phrases.len(), count);
+    }
+
+    #[test]
+    fn duplicate_of_filtered_phrase_can_be_edited_without_changing_original() {
+        let (ctx, mut app) = app();
+        let first = app.phrase.unwrap();
+        app.search = "mfg".into();
+        app.duplicate();
+        let id = app.phrase.unwrap();
+        assert!(app.visible_phrases().contains(&id));
+        frame(&ctx, &mut app, vec![]);
+        frame(&ctx, &mut app, vec![Event::Text("Meine Kopie".into())]);
+        let copy = app.lib.phrase(id).unwrap();
+        assert_eq!(copy.description, "Meine Kopie");
+        assert!(!copy.hotkey.is_set() && copy.autotext.is_empty());
+        assert_eq!(app.lib.phrase(first).unwrap().autotext, "mfg");
+        assert_eq!(app.sh.lib.read().unwrap().phrase(id).unwrap().description, "Meine Kopie");
+    }
+
+    #[test]
+    fn macro_replaces_selection_at_unicode_character_offsets() {
+        use egui::text::{CCursorRange, CCursor};
+        let ctx = Context::default();
+        let id = egui::Id::new("macro");
+        let mut state = egui::text_edit::TextEditState::default();
+        state.cursor.set_char_range(Some(CCursorRange::two(CCursor::new(7), CCursor::new(4))));
+        state.store(&ctx, id);
+        let mut text = "Grüßalt 🌷".to_owned();
+        insert_macro(&ctx, id, &mut text, "{#date}");
+        insert_macro(&ctx, id, &mut text, "!");
+        assert_eq!(text, "Grüß{#date}! 🌷");
+    }
+
+    #[test]
+    fn hotkey_capture_does_not_consume_normal_typing_or_override_assignments() {
+        let (ctx, mut app) = app();
+        let phrase = app.phrase.unwrap();
+        let original = app.settings.popup_hotkey;
+        let hk = app.lib.phrase(phrase).unwrap().hotkey;
+        assert!(app.hotkey_conflict(Capture::Popup, hk));
+        assert!(!app.hotkey_conflict(Capture::Phrase(phrase), hk));
+        app.capture = Some(Capture::Popup);
+        frame(&ctx, &mut app, vec![key(Key::A)]);
+        assert_eq!(app.settings.popup_hotkey, original);
+        assert!(app.message.is_some());
+        assert!(app.capture.is_none());
+    }
+
+    #[test]
+    fn new_phrase_from_all_avoids_disabled_import_folders() {
+        let (_, mut app) = app();
+        for f in &mut app.lib.folders { f.enabled = false; }
+        app.new_phrase("Testdaten".to_owned());
+        let p = app.lib.phrase(app.phrase.unwrap()).unwrap();
+        assert!(app.lib.phrase_active(p));
+        assert_eq!(p.content, "Testdaten");
+    }
+
+    #[test]
+    fn fast_ctrl_n_uses_modifiers_on_the_key_event() {
+        let (ctx, mut app) = app();
+        let count = app.lib.phrases.len();
+        let mut event = key(Key::N);
+        if let Event::Key { modifiers, .. } = &mut event { modifiers.ctrl = true; }
+        frame(&ctx, &mut app, vec![event]);
+        assert_eq!(app.lib.phrases.len(), count + 1);
+    }
+
+    #[test]
+    fn cancel_selection_never_adds_a_phrase() {
+        let (ctx, mut app) = app();
+        let count = app.lib.phrases.len();
+        app.sh.push_event(UiEvent::NewPhrase("Auswahl".to_owned()));
+        frame(&ctx, &mut app, vec![]);
+        assert!(app.selection.is_some());
+        frame(&ctx, &mut app, vec![key(Key::Escape)]);
+        assert!(app.selection.is_none());
+        assert_eq!(app.lib.phrases.len(), count);
     }
 }

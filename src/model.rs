@@ -1,11 +1,14 @@
 //! Data model: phrase library, settings, statistics and their storage.
 
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
-use std::path::PathBuf;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 pub const MAX_AUTOTEXT: usize = 32;
+// Leave space for the import container. 1.1.0 could accidentally save a 64th level.
+const MAX_FOLDER_DEPTH: usize = 63;
+pub(crate) const MAX_SAVED_DEPTH: usize = MAX_FOLDER_DEPTH + 1;
 
 /// What must follow an autotext before it runs ("after" rule).
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -118,13 +121,11 @@ impl BeforeMode {
     ];
 }
 
-const LETTERS: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
 const DIGITS: &str = "0123456789";
 
-/// The fixed character sets of modes 3-9.
+/// The fixed character sets of modes 4-9.
 fn fixed_set(i: u8) -> &'static str {
     match i {
-        3 => LETTERS,
         4 => DIGITS,
         5 => "\r\n",
         6 => "\t",
@@ -141,7 +142,7 @@ impl BeforeMode {
         let set = match self {
             BeforeMode::Any => return true,
             BeforeMode::Default => global,
-            BeforeMode::Letters => fixed_set(3),
+            BeforeMode::Letters => return c.is_some_and(char::is_alphabetic),
             BeforeMode::Digits => fixed_set(4),
             BeforeMode::Enter => fixed_set(5),
             BeforeMode::Tab => fixed_set(6),
@@ -165,7 +166,7 @@ impl TriggerMode {
             TriggerMode::Immediate | TriggerMode::Confirm => false,
             TriggerMode::AnyChar => true,
             TriggerMode::AfterDelimiter => global.contains(c),
-            TriggerMode::Letters => fixed_set(3).contains(c),
+            TriggerMode::Letters => c.is_alphabetic(),
             TriggerMode::Digits => fixed_set(4).contains(c),
             TriggerMode::Enter => c == '\n' || c == '\r',
             TriggerMode::Tab => c == '\t',
@@ -310,9 +311,64 @@ pub struct Library {
 }
 
 impl Library {
+    fn highest_id(&self) -> u64 {
+        self.folders.iter().map(|f| f.id)
+            .chain(self.phrases.iter().map(|p| p.id))
+            .fold(self.next_id, u64::max)
+    }
+
     pub fn new_id(&mut self) -> u64 {
-        self.next_id += 1;
+        // A hand-edited profile may have a stale counter or an ID at u64::MAX.
+        self.next_id = self.highest_id().checked_add(1).unwrap_or_else(|| {
+            let mut id = 1;
+            while self.folder(id).is_some() || self.phrase(id).is_some() {
+                id += 1;
+            }
+            id
+        });
         self.next_id
+    }
+
+    pub fn check_new_folder(&self, parent: Option<u64>) -> Result<(), String> {
+        let depth = folder_depth(parent, |id| self.folder(id).map(|f| f.parent))?;
+        if depth >= MAX_FOLDER_DEPTH {
+            return Err(format!("Höchstens {MAX_FOLDER_DEPTH} Ordnerebenen sind möglich."));
+        }
+        Ok(())
+    }
+
+    /// Validate and reserve the complete ID range before changing the current library.
+    pub fn merge_import(&mut self, other: Library, name: String) -> Result<u64, String> {
+        if validate_folders(&other)? >= MAX_FOLDER_DEPTH {
+            return Err(format!(
+                "Für den zusätzlichen Importordner ist kein Platz. Bitte reduzieren Sie die Datei auf höchstens {} Ordnerebenen.",
+                MAX_FOLDER_DEPTH - 1
+            ));
+        }
+        let first = self.highest_id();
+        let end = first.checked_add(1 + other.folders.len() as u64 + other.phrases.len() as u64)
+            .ok_or("Es stehen nicht genügend freie Nummern für diesen Import zur Verfügung.")?;
+        let root = first + 1;
+        let mut next = root;
+        let mut ids = HashMap::new();
+        for folder in &other.folders {
+            next += 1;
+            ids.insert(folder.id, next);
+        }
+        self.folders.push(Folder { id: root, name, parent: None, enabled: false });
+        for mut folder in other.folders {
+            folder.id = ids[&folder.id];
+            folder.parent = Some(folder.parent.map_or(root, |id| ids[&id]));
+            self.folders.push(folder);
+        }
+        for mut phrase in other.phrases {
+            next += 1;
+            phrase.id = next;
+            phrase.folder = ids[&phrase.folder];
+            self.phrases.push(phrase);
+        }
+        self.next_id = end;
+        Ok(root)
     }
 
     pub fn folder(&self, id: u64) -> Option<&Folder> {
@@ -334,17 +390,21 @@ impl Library {
     }
 
     /// The folder and all folders below it.
-    pub fn subtree(&self, id: u64) -> Vec<u64> {
-        let mut out = vec![id];
-        let mut i = 0;
-        while i < out.len() {
-            let cur = out[i];
-            for f in &self.folders {
-                if f.parent == Some(cur) && !out.contains(&f.id) {
-                    out.push(f.id);
+    pub fn subtree(&self, id: u64) -> HashSet<u64> {
+        let mut children = HashMap::<u64, Vec<u64>>::new();
+        for folder in &self.folders {
+            if let Some(parent) = folder.parent {
+                children.entry(parent).or_default().push(folder.id);
+            }
+        }
+        let mut out = HashSet::new();
+        let mut pending = vec![id];
+        while let Some(current) = pending.pop() {
+            if out.insert(current) {
+                if let Some(ids) = children.remove(&current) {
+                    pending.extend(ids);
                 }
             }
-            i += 1;
         }
         out
     }
@@ -361,11 +421,11 @@ impl Library {
                     }
                     cur = f.parent;
                 }
-                None => return true,
+                None => return false,
             }
             guard += 1;
-            if guard > 64 {
-                break;
+            if guard > MAX_SAVED_DEPTH {
+                return false;
             }
         }
         true
@@ -387,7 +447,7 @@ impl Library {
                 break;
             }
             guard += 1;
-            if guard > 64 {
+            if guard >= MAX_SAVED_DEPTH {
                 break;
             }
         }
@@ -620,13 +680,14 @@ impl Stats {
         if self.first_use.is_empty() {
             self.first_use = today.to_string();
         }
-        self.today_phrases += 1;
-        self.total_phrases += 1;
+        self.today_phrases = self.today_phrases.saturating_add(1);
+        self.total_phrases = self.total_phrases.saturating_add(1);
         let c = chars_saved.max(0) as u64;
-        self.today_chars += c;
-        self.total_chars += c;
+        self.today_chars = self.today_chars.saturating_add(c);
+        self.total_chars = self.total_chars.saturating_add(c);
         if let Some(id) = phrase {
-            *self.uses.entry(id).or_insert(0) += 1;
+            let count = self.uses.entry(id).or_default();
+            *count = count.saturating_add(1);
         }
     }
 }
@@ -636,25 +697,41 @@ impl Stats {
 
 static FILE_LOCK: Mutex<()> = Mutex::new(());
 
-pub fn data_dir() -> PathBuf {
-    let base = std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
-    let dir = base.join("KeyCraft");
-    let _ = std::fs::create_dir_all(&dir);
-    dir
+fn profile_path() -> Result<PathBuf, String> {
+    std::env::var_os("APPDATA").map(PathBuf::from)
+        .filter(|base| base.is_absolute())
+        .map(|base| base.join("KeyCraft"))
+        .ok_or_else(|| "Windows meldet keinen gültigen APPDATA-Profilpfad.".into())
 }
 
-fn load_json<T: for<'de> Deserialize<'de>>(dir: &std::path::Path, name: &str, first_run: fn() -> T) -> Result<T, String> {
+// For display only. File operations always require an absolute profile location.
+pub fn data_dir() -> PathBuf {
+    profile_path().unwrap_or_else(|_| PathBuf::from(r"%APPDATA%\KeyCraft"))
+}
+
+fn load_json<T: for<'de> Deserialize<'de>>(dir: &Path, name: &str, first_run: fn() -> T) -> Result<T, String> {
     let path = dir.join(name);
     match std::fs::read_to_string(&path) {
-        Ok(text) => serde_json::from_str(&text).map_err(|e| format!("{} · {e}", path.display())),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(first_run()),
+        Ok(text) => serde_json::from_str(text.trim_start_matches('\u{feff}')).map_err(|e| format!("{} · {e}", path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            // An interrupted first save can leave the only copy in the staging file.
+            let tmp = dir.join(format!("{name}.tmp"));
+            if tmp.try_exists().map_err(|e| format!("{} · {e}", tmp.display()))? {
+                return Err(format!("{name} fehlt. Bitte sichern und prüfen Sie die temporäre Datei {} vor dem Neustart.", tmp.display()));
+            }
+            Ok(first_run())
+        }
         Err(e) => Err(format!("{} · {e}", path.display())),
     }
 }
 
 fn save_json<T: Serialize>(name: &str, value: &T) -> Result<(), String> {
+    save_json_at(&profile_path()?, name, value)
+}
+
+fn save_json_at<T: Serialize>(dir: &Path, name: &str, value: &T) -> Result<(), String> {
     let _g = FILE_LOCK.lock().map_err(|_| "Speichern ist momentan nicht möglich.")?;
-    let dir = data_dir();
+    std::fs::create_dir_all(dir).map_err(|e| format!("{} · {e}", dir.display()))?;
     let text = serde_json::to_string_pretty(value).map_err(|e| e.to_string())?;
     let tmp = dir.join(format!("{name}.tmp"));
     std::fs::write(&tmp, text)
@@ -663,14 +740,25 @@ fn save_json<T: Serialize>(name: &str, value: &T) -> Result<(), String> {
 }
 
 pub fn load_profile() -> Result<(Library, Settings, Stats), String> {
-    let dir = data_dir();
-    let lib = load_json(&dir, "phrases.json", Library::sample)?;
+    load_profile_from(&profile_path()?)
+}
+
+fn load_profile_from(dir: &Path) -> Result<(Library, Settings, Stats), String> {
+    let lib = load_json(dir, "phrases.json", Library::sample)?;
     validate_folders(&lib).map_err(|e| format!("phrases.json · {e}"))?;
-    let settings = load_json(&dir, "settings.json", Settings::default)?;
-    let stats = load_json(&dir, "stats.json", Stats::default)?;
+    let mut settings = load_json(dir, "settings.json", Settings::default)?;
+    // A manually edited delay should not stall the worker or overflow a timeout.
+    // Apply the same ranges as the advanced settings editor before the engine runs.
+    settings.sim_key_delay_ms = settings.sim_key_delay_ms.min(2000);
+    settings.focus_delay_ms = settings.focus_delay_ms.min(2000);
+    settings.restore_clb_delay_ms = settings.restore_clb_delay_ms.clamp(50, 5000);
+    settings.plain_clb_delay_ms = settings.plain_clb_delay_ms.min(2000);
+    settings.key_delay_ms = settings.key_delay_ms.min(500);
+    let stats = load_json(dir, "stats.json", Stats::default)?;
     Ok((lib, settings, stats))
 }
 pub fn save_library(lib: &Library) -> Result<(), String> {
+    validate_folders(lib)?;
     save_json("phrases.json", lib)
 }
 pub fn save_settings(s: &Settings) -> Result<(), String> {
@@ -682,54 +770,423 @@ pub fn save_stats(s: &Stats) -> Result<(), String> {
 const LEGACY_CLIPS: [&str; 2] = ["clipboard.json", "clipboard.json.tmp"];
 
 pub fn has_old_history() -> bool {
-    let dir = data_dir();
+    let Ok(dir) = profile_path() else { return false };
     LEGACY_CLIPS.iter().any(|name| dir.join(name).exists())
 }
 
 pub fn remove_old_history() -> std::io::Result<()> {
-    let dir = data_dir();
-    for name in LEGACY_CLIPS {
-        match std::fs::remove_file(dir.join(name)) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
-            _ => {}
+    let dir = profile_path().map_err(std::io::Error::other)?;
+    remove_known_files(&dir, &LEGACY_CLIPS)
+}
+
+fn remove_known_files(dir: &Path, names: &[&str]) -> std::io::Result<()> {
+    use std::io::ErrorKind;
+    let metadata = match std::fs::symlink_metadata(dir) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        result => result?,
+    };
+    #[cfg(windows)]
+    let linked = {
+        use std::os::windows::fs::MetadataExt;
+        // Includes directory junctions in addition to symbolic links.
+        metadata.file_attributes() & 0x400 != 0
+    };
+    #[cfg(not(windows))]
+    let linked = metadata.is_symlink();
+    if linked || !metadata.is_dir() {
+        return Err(std::io::Error::other("Der Profilordner ist ein Verweis oder kein Verzeichnis. Bitte prüfen Sie ihn manuell."));
+    }
+    for name in names {
+        if let Err(e) = std::fs::remove_file(dir.join(name)) {
+            if e.kind() != ErrorKind::NotFound { return Err(e); }
         }
     }
     Ok(())
 }
 
-pub fn export_library(lib: &Library, path: &std::path::Path) -> Result<(), String> {
-    let text = serde_json::to_string_pretty(lib).map_err(|e| e.to_string())?;
-    std::fs::write(path, text).map_err(|e| e.to_string())
+pub fn remove_profile_files() -> Result<(), String> {
+    let dir = profile_path()?;
+    remove_profile_at(&dir).map_err(|e| format!("{} · {e}", dir.display()))
 }
 
-pub fn import_library(path: &std::path::Path) -> Result<Library, String> {
+fn remove_profile_at(dir: &Path) -> std::io::Result<()> {
+    // Never delete exports, subfolders or unrelated files left in this directory.
+    remove_known_files(dir, &[
+        "phrases.json", "phrases.json.tmp", "settings.json", "settings.json.tmp",
+        "stats.json", "stats.json.tmp", "clipboard.json", "clipboard.json.tmp",
+    ])?;
+    use std::io::ErrorKind;
+    match std::fs::remove_dir(dir) {
+        Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::DirectoryNotEmpty) => Ok(()),
+        result => result,
+    }
+}
+
+pub fn export_library(lib: &Library, path: &Path) -> Result<(), String> {
+    export_to(lib, path, &profile_path()?)
+}
+
+fn export_to(lib: &Library, path: &Path, profile: &Path) -> Result<(), String> {
+    use std::io::Write;
+    validate_folders(lib)?;
+    if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+        let name = name.trim_end_matches([' ', '.']).to_ascii_lowercase();
+        let base = name.strip_suffix(".tmp").unwrap_or(&name);
+        if matches!(base, "phrases.json" | "settings.json" | "stats.json" | "clipboard.json") {
+            let parent = path.parent().unwrap_or(Path::new(""));
+            let parent = if parent.as_os_str().is_empty() { Path::new(".") } else { parent };
+            if let (Ok(dir), Ok(profile)) = (parent.canonicalize(), profile.canonicalize()) {
+                if dir == profile {
+                    return Err("Bitte wählen Sie für den Export einen anderen Namen als den einer KeyCraft-Profildatei.".into());
+                }
+            }
+        }
+    }
+
+    // Do not truncate a previous backup if a write fails (e.g. a full USB drive).
+    let mut tmp = path.as_os_str().to_os_string();
+    tmp.push(format!(".{}.tmp", std::process::id()));
+    let text = serde_json::to_vec_pretty(lib).map_err(|e| e.to_string())?;
+    let mut file = std::fs::File::create_new(&tmp).map_err(|e| e.to_string())?;
+    let result = file.write_all(&text).and_then(|_| file.sync_all());
+    drop(file);
+    if let Err(e) = result.and_then(|_| std::fs::rename(&tmp, path)) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.to_string());
+    }
+    Ok(())
+}
+
+pub fn import_library(path: &Path) -> Result<Library, String> {
     let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
-    let lib: Library = serde_json::from_str(&text).map_err(|e| format!("Keine gültige KeyCraft-Datei: {e}"))?;
+    let lib: Library = serde_json::from_str(text.trim_start_matches('\u{feff}')).map_err(|e| format!("Keine gültige KeyCraft-Datei: {e}"))?;
     validate_folders(&lib)?;
     Ok(lib)
 }
 
-fn validate_folders(lib: &Library) -> Result<(), String> {
+fn folder_depth(mut current: Option<u64>, parent: impl Fn(u64) -> Option<Option<u64>>) -> Result<usize, String> {
+    let mut depth = 0;
+    while let Some(id) = current {
+        if depth >= MAX_SAVED_DEPTH {
+            return Err("Die Ordner sind zu tief verschachtelt oder bilden einen Kreis.".into());
+        }
+        current = parent(id).ok_or("Übergeordneter Ordner fehlt.")?;
+        depth += 1;
+    }
+    Ok(depth)
+}
+
+fn validate_folders(lib: &Library) -> Result<usize, String> {
     let parents: HashMap<_, _> = lib.folders.iter().map(|f| (f.id, f.parent)).collect();
     if parents.len() != lib.folders.len() {
         return Err("Mehrdeutige Ordnernummern.".into());
     }
+    let mut depth = 0;
     for folder in &lib.folders {
-        let mut current = folder.parent;
-        for _ in 0..62 {
-            let Some(id) = current else { break };
-            current = *parents.get(&id).ok_or("Übergeordneter Ordner fehlt.")?;
+        depth = depth.max(folder_depth(Some(folder.id), |id| parents.get(&id).copied())?);
+    }
+    let mut ids = HashSet::new();
+    for phrase in &lib.phrases {
+        if !ids.insert(phrase.id) {
+            return Err("Mehrdeutige Textbausteinnummern.".into());
         }
-        if current.is_some() {
-            return Err("Die Ordner sind zu tief verschachtelt oder bilden einen Kreis.".into());
+        if !parents.contains_key(&phrase.folder) {
+            return Err(format!("Ordner für Textbaustein {} fehlt.", phrase.id));
         }
     }
-    Ok(())
+    Ok(depth)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn in_test_dir(run: impl FnOnce(&Path)) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let salt = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let path = std::env::temp_dir().join(format!("KeyCraft-{}-{salt}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+        std::fs::create_dir(&path).unwrap();
+        run(&path);
+        for file in std::fs::read_dir(&path).unwrap() {
+            std::fs::remove_file(file.unwrap().path()).unwrap();
+        }
+        std::fs::remove_dir(path).unwrap();
+    }
+
+    fn nested(depth: usize) -> Library {
+        let mut lib = Library::default();
+        let mut parent = None;
+        for _ in 0..depth {
+            let id = lib.new_id();
+            lib.folders.push(Folder { id, name: format!("Ordner {id}"), parent, enabled: true });
+            parent = Some(id);
+        }
+        lib
+    }
+
+    #[test]
+    fn deleting_large_import_leaves_unrelated_folders_intact() {
+        let mut lib = Library::sample();
+        let initial_count = lib.folders.len();
+        let template = lib.phrases[0].clone();
+        let mut source = Library::default();
+        for id in 1..=10_000 {
+            source.folders.push(Folder { id, name: format!("F{id}"), parent: None, enabled: true });
+            source.phrases.push(Phrase { id: id + 10_000, folder: id, ..template.clone() });
+        }
+        let root = lib.merge_import(source, "Großer Import".into()).unwrap();
+        assert_eq!(lib.subtree(root).len(), 10_001);
+        lib.delete_folder(root);
+        assert_eq!(lib.folders.len(), initial_count);
+        assert_eq!(lib.phrases.len(), Library::sample().phrases.len());
+        assert!(validate_folders(&lib).is_ok());
+    }
+
+    #[test]
+    fn day_rollover_and_extreme_saved_statistics_keep_valid_counts() {
+        let mut stats = Stats::default();
+        stats.record(Some(7), 12, "2026-12-31");
+        stats.total_chars = u64::MAX - 1;
+        stats.uses.insert(7, u64::MAX);
+        stats.record(Some(7), 10, "2027-01-01");
+        assert_eq!((stats.today_phrases, stats.today_chars), (1, 10));
+        assert_eq!(stats.total_chars, u64::MAX);
+        assert_eq!(stats.uses[&7], u64::MAX);
+        assert_eq!(stats.first_use, "2026-12-31");
+    }
+
+    #[test]
+    fn maximum_depth_also_accounts_for_import_container() {
+        let mut lib = Library::sample();
+        let before = serde_json::to_value(&lib).unwrap();
+        let source = nested(MAX_FOLDER_DEPTH);
+        assert!(source.check_new_folder(Some(source.next_id)).is_err());
+        assert!(source.check_new_folder(Some(source.next_id - 1)).is_ok());
+        assert!(source.check_new_folder(Some(9999)).is_err());
+        assert!(lib.merge_import(source, "Zu tief".into()).is_err());
+        assert_eq!(before, serde_json::to_value(&lib).unwrap());
+        lib.merge_import(nested(MAX_FOLDER_DEPTH - 1), "Import".into()).unwrap();
+        assert_eq!(validate_folders(&lib).unwrap(), MAX_FOLDER_DEPTH);
+        assert!(validate_folders(&nested(MAX_SAVED_DEPTH + 1)).is_err());
+    }
+
+    #[test]
+    fn failed_import_leaves_existing_library_untouched() {
+        let mut lib = Library::sample();
+        lib.next_id = u64::MAX - 1;
+        let before = serde_json::to_value(&lib).unwrap();
+        assert!(lib.merge_import(Library::sample(), "Test".into()).is_err());
+        assert_eq!(before, serde_json::to_value(&lib).unwrap());
+    }
+
+    #[test]
+    fn old_import_with_extra_level_can_be_opened_and_remains_disabled() {
+        in_test_dir(|dir| {
+            let mut source = nested(64);
+            source.folders[0].enabled = false;
+            source.phrases.push(Phrase { id: 65, folder: 64, ..Library::sample().phrases[0].clone() });
+            std::fs::write(dir.join("phrases.json"), serde_json::to_vec(&source).unwrap()).unwrap();
+            let (lib, _, _) = load_profile_from(dir).unwrap();
+            assert!(!lib.phrase_active(&lib.phrases[0]));
+            assert_eq!(lib.folder_path(64).split(" / ").count(), 64);
+            assert!(lib.check_new_folder(Some(64)).is_err());
+        });
+    }
+
+    #[test]
+    fn cleanup_preserves_exports_and_subdirectories() {
+        in_test_dir(|dir| {
+            let profile = dir.join("KeyCraft");
+            let nested = profile.join("Eigene Dateien");
+            std::fs::create_dir_all(&nested).unwrap();
+            let private = nested.join("phrases.json");
+            let backup = profile.join("Meine Sicherung.json");
+            for path in [&private, &backup] {
+                std::fs::write(path, "behalten").unwrap();
+            }
+            for name in ["phrases", "settings", "stats", "clipboard"] {
+                for ext in ["json", "json.tmp"] {
+                    std::fs::write(profile.join(format!("{name}.{ext}")), "Test").unwrap();
+                }
+            }
+            remove_known_files(&profile, &LEGACY_CLIPS).unwrap();
+            assert!(!profile.join("clipboard.json").exists());
+            assert!(profile.join("phrases.json").exists());
+            remove_profile_at(&profile).unwrap();
+            assert_eq!(std::fs::read_dir(&profile).unwrap().count(), 2);
+            for path in [&private, &backup] {
+                assert_eq!(std::fs::read_to_string(path).unwrap(), "behalten");
+                std::fs::remove_file(path).unwrap();
+            }
+            std::fs::remove_dir(nested).unwrap();
+            remove_profile_at(&profile).unwrap();
+            assert!(!profile.exists());
+            remove_profile_at(&profile).unwrap();
+        });
+    }
+
+    #[test]
+    fn extreme_delays_cannot_stall_the_worker_after_restart() {
+        in_test_dir(|dir| {
+            let settings = Settings {
+                sim_key_delay_ms: u64::MAX, focus_delay_ms: u64::MAX, key_delay_ms: u64::MAX,
+                restore_clb_delay_ms: 0, plain_clb_delay_ms: u64::MAX, ..Settings::default()
+            };
+            std::fs::write(dir.join("settings.json"), serde_json::to_vec(&settings).unwrap()).unwrap();
+            let (_, settings, _) = load_profile_from(dir).unwrap();
+            assert_eq!(settings.focus_delay_ms, 2000);
+            assert_eq!(settings.sim_key_delay_ms, 2000);
+            assert_eq!(settings.key_delay_ms, 500);
+            assert_eq!(settings.restore_clb_delay_ms, 50);
+            assert_eq!(settings.plain_clb_delay_ms, 2000);
+        });
+    }
+
+    #[test]
+    fn import_is_disabled_survives_restart_and_can_be_deleted_separately() {
+        in_test_dir(|dir| {
+            let mut lib = Library::sample();
+            let original = lib.phrases.len();
+            let mut source = Library::sample();
+            source.folders.reverse();
+            source.phrases[0].enabled = false;
+            source.phrases[1].content = "Grüße ❤\n{#date} — العربية".into();
+            let backup = dir.join("Sicherung März.json");
+            export_to(&source, &backup, dir).unwrap();
+            let root = lib.merge_import(import_library(&backup).unwrap(), "Import".into()).unwrap();
+            std::fs::write(dir.join("phrases.json"), serde_json::to_vec(&lib).unwrap()).unwrap();
+            let (mut lib, _, _) = load_profile_from(dir).unwrap();
+            assert_eq!(lib.phrases.len(), 2 * original);
+            assert!(lib.phrases[original..].iter().all(|p| !lib.phrase_active(p)));
+            assert!(lib.phrases[..original].iter().all(|p| lib.phrase_active(p)));
+            lib.folders.iter_mut().find(|f| f.id == root).unwrap().enabled = true;
+            for (p, imported) in source.phrases.iter().zip(&lib.phrases[original..]) {
+                assert_eq!(lib.phrase_active(imported), p.enabled);
+                assert_eq!(imported.content, p.content);
+                assert_eq!(lib.folder_path(imported.folder), format!("Import / {}", source.folder_path(p.folder)));
+            }
+            lib.delete_folder(root);
+            assert_eq!(lib.phrases.len(), original);
+            assert_eq!(lib.folders.len(), source.folders.len());
+            assert!(validate_folders(&lib).is_ok());
+        });
+    }
+
+    #[test]
+    fn v1_profile_keeps_custom_phrases_and_ignores_old_clipboard() {
+        in_test_dir(|dir| {
+            let data = r#"{"next_id":2,"folders":[{"id":1,"name":"Briefe","parent":null}],
+                "phrases":[{"id":2,"folder":1,"description":"Gruß","content":"Mit besten Grüßen","autotext":"mbg"}]}"#;
+            let path = dir.join("phrases.json");
+            std::fs::write(&path, format!("\u{feff}{data}")).unwrap();
+            std::fs::write(dir.join("settings.json"), r#"{"enabled":false,"watch_clipboard":true,"insert_method":"Clipboard"}"#).unwrap();
+            std::fs::write(dir.join("stats.json"), r#"{"uses":{"2":7}}"#).unwrap();
+            std::fs::write(dir.join("clipboard.json"), "kein JSON").unwrap();
+            let (lib, settings, stats) = load_profile_from(dir).unwrap();
+            assert_eq!(lib.phrase(2).unwrap().autotext, "mbg");
+            assert_eq!(import_library(&path).unwrap().phrases.len(), 1);
+            assert_eq!(settings.insert_method, InsertMethod::Clipboard);
+            assert!(!settings.watch_clipboard && !settings.enabled && !settings.record_stats);
+            assert_eq!(stats.uses[&2], 7);
+        });
+    }
+
+    #[test]
+    fn interrupted_first_save_never_overwrites_the_only_copy() {
+        in_test_dir(|dir| {
+            let tmp = dir.join("phrases.json.tmp");
+            std::fs::write(&tmp, "unvollständig").unwrap();
+            assert!(load_profile_from(dir).unwrap_err().contains("phrases.json.tmp"));
+            assert_eq!(std::fs::read_to_string(tmp).unwrap(), "unvollständig");
+            assert!(!dir.join("phrases.json").exists());
+        });
+    }
+
+    #[test]
+    fn save_restart_then_blocked_autosave_retains_last_good_library() {
+        in_test_dir(|dir| {
+            let profile = dir.join("Neues Profil ÄÖÜ");
+            let (mut library, mut settings, mut stats) = load_profile_from(&profile).unwrap();
+            settings.watch_clipboard = true;
+            settings.record_stats = true;
+            stats.record(Some(library.phrases[0].id), 42, "2026-12-31");
+            save_json_at(&profile, "settings.json", &settings).unwrap();
+            save_json_at(&profile, "stats.json", &stats).unwrap();
+            save_json_at(&profile, "phrases.json", &library).unwrap();
+            library.phrases[0].content = "Änderung № 2".into();
+            save_json_at(&profile, "phrases.json", &library).unwrap();
+            let tmp = profile.join("phrases.json.tmp");
+            std::fs::create_dir(&tmp).unwrap();
+            library.phrases.clear();
+            assert!(save_json_at(&profile, "phrases.json", &library).is_err());
+            let (lib, settings, stats) = load_profile_from(&profile).unwrap();
+            assert_eq!(lib.phrases[0].content, "Änderung № 2");
+            assert!(settings.record_stats && !settings.watch_clipboard);
+            assert_eq!(stats.total_chars, 42);
+            std::fs::remove_dir(tmp).unwrap();
+            remove_profile_at(&profile).unwrap();
+        });
+    }
+
+    #[test]
+    fn export_protects_profile_and_existing_backup_on_failure() {
+        in_test_dir(|dir| {
+            let lib = Library::sample();
+            for name in ["phrases.json", "Settings.json", "stats.json", "phrases.json.tmp", "clipboard.json"] {
+                let path = dir.join(name);
+                std::fs::write(&path, "geschützt").unwrap();
+                assert!(export_to(&lib, &path, dir).is_err());
+                assert_eq!(std::fs::read_to_string(path).unwrap(), "geschützt");
+            }
+            let backup = dir.join("Backup.json");
+            let tmp = dir.join(format!("Backup.json.{}.tmp", std::process::id()));
+            std::fs::write(&backup, "alte Sicherung").unwrap();
+            std::fs::write(&tmp, "belegt").unwrap();
+            assert!(export_to(&lib, &backup, dir).is_err());
+            assert_eq!(std::fs::read_to_string(&backup).unwrap(), "alte Sicherung");
+            assert_eq!(std::fs::read_to_string(&tmp).unwrap(), "belegt");
+            std::fs::remove_file(&tmp).unwrap();
+            export_to(&lib, &backup, dir).unwrap();
+            assert_eq!(import_library(&backup).unwrap().phrases.len(), lib.phrases.len());
+            assert!(!tmp.exists());
+        });
+    }
+
+    #[test]
+    fn letters_before_and_after_include_umlauts() {
+        for ch in ['A', 'ä', 'Ö', 'ß', 'é', 'λ'] {
+            assert!(BeforeMode::Letters.allows(Some(ch), "", ""), "{ch}");
+            assert!(TriggerMode::Letters.triggered_by(ch, "", ""), "{ch}");
+        }
+        for ch in ['0', ' ', '.', '🙂'] {
+            assert!(!BeforeMode::Letters.allows(Some(ch), "", ""));
+            assert!(!TriggerMode::Letters.triggered_by(ch, "", ""));
+        }
+        assert!(!BeforeMode::Letters.allows(None, "", ""));
+    }
+
+    #[test]
+    fn malformed_references_and_duplicate_phrases_are_not_activated() {
+        let mut lib = Library::sample();
+        lib.phrases[0].folder = 9999;
+        assert!(!lib.phrase_active(&lib.phrases[0]));
+        assert!(validate_folders(&lib).is_err());
+        let mut lib = Library::sample();
+        lib.phrases[1].id = lib.phrases[0].id;
+        assert!(validate_folders(&lib).is_err());
+    }
+
+    #[test]
+    fn stale_or_exhausted_counters_never_reuse_an_id() {
+        let mut lib = Library::sample();
+        let max = lib.next_id;
+        for counter in [0, max - 1, u64::MAX] {
+            lib.next_id = counter;
+            let id = lib.new_id();
+            assert!(id > max);
+        }
+    }
 
     #[test]
     fn unreadable_json_never_becomes_a_sample_library() {

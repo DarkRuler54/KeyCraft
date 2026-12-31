@@ -6,7 +6,7 @@ use crate::model::{self, Hotkey, Library, PasteKeys, Phrase, TriggerMode};
 use crate::shared::{icon_rgba, Shared, UiEvent};
 use std::cell::RefCell;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -40,14 +40,24 @@ const CMD_NEW: usize = 3;
 const CMD_TOGGLE: usize = 4;
 const CMD_SETTINGS: usize = 5;
 const CMD_QUIT: usize = 6;
+// Clipboard history has at most 500 entries. Reserve a fixed range below
+// the variable-length phrase list, so large libraries cannot select a clip.
+const CMD_CLIP_BASE: usize = 100;
 const CMD_PHRASE_BASE: usize = 10_000;
-const CMD_CLIP_BASE: usize = 40_000;
 
 const CF_UNICODETEXT: u32 = 13;
 
 static SHARED: OnceLock<Arc<Shared>> = OnceLock::new();
-static JOBS: OnceLock<Mutex<Sender<(isize, Job)>>> = OnceLock::new();
+static JOBS: OnceLock<Mutex<Sender<(Target, Job)>>> = OnceLock::new();
+// Any new user input or pause invalidates pending edits, even if the same
+// window becomes active again before a delay has elapsed.
+static INPUT_GENERATION: AtomicU64 = AtomicU64::new(0);
 static FORM_OPEN: AtomicBool = AtomicBool::new(false);
+static FORM_STALE: AtomicBool = AtomicBool::new(false);
+
+pub fn form_stale() -> bool {
+    FORM_STALE.load(Ordering::SeqCst)
+}
 static CLIP_BASELINE: AtomicU32 = AtomicU32::new(0);
 static CLIP_BUSY: AtomicBool = AtomicBool::new(false);
 static OWN_CLIP_SEQ: AtomicU32 = AtomicU32::new(0);
@@ -56,6 +66,7 @@ fn shared() -> &'static Arc<Shared> {
     SHARED.get().expect("engine not started")
 }
 
+#[derive(Debug, PartialEq)]
 enum Job {
     /// An autotext was typed: erase it, insert the phrase, re-type the delimiter.
     /// `prefix` is typed first (a swallowed character when the autotext is kept).
@@ -71,16 +82,14 @@ enum Job {
 }
 
 fn send_job(j: Job) {
-    enqueue(unsafe { GetForegroundWindow().0 as isize }, j);
+    if let Some(target) = Target::current() {
+        enqueue(target, j);
+    }
 }
 
-fn enqueue(target: isize, j: Job) {
-    if FORM_OPEN.load(Ordering::SeqCst) { return; }
-    if let Some(tx) = JOBS.get() {
-        if let Ok(tx) = tx.lock() {
-            let _ = tx.send((target, j));
-        }
-    }
+fn enqueue(target: Target, j: Job) -> bool {
+    !FORM_OPEN.load(Ordering::SeqCst)
+        && JOBS.get().and_then(|tx| tx.lock().ok()).is_some_and(|tx| tx.send((target, j)).is_ok())
 }
 
 pub fn start(sh: Arc<Shared>) {
@@ -155,6 +164,7 @@ thread_local! {
 #[derive(Default)]
 struct HookState {
     buf: Vec<char>,
+    before: Option<char>,
     fg: isize,
     focus: isize,
 }
@@ -295,6 +305,7 @@ unsafe fn register_all(hwnd: HWND) {
         }
     });
     if !settings.enabled {
+        INPUT_GENERATION.fetch_add(1, Ordering::SeqCst);
         sh.failed_hotkeys.lock().unwrap().clear();
         sh.last_action.lock().unwrap().clear();
         sh.repaint();
@@ -413,9 +424,9 @@ unsafe extern "system" fn engine_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, l
 }
 
 fn menu_text(s: &str, max: usize) -> String {
-    let one_line: String = s.chars().map(|c| if c == '\n' || c == '\r' || c == '\t' { ' ' } else { c }).collect();
-    let mut t: String = one_line.chars().take(max).collect();
-    if one_line.chars().count() > max {
+    let mut one_line = s.chars().map(|c| if c.is_control() { ' ' } else { c });
+    let mut t: String = one_line.by_ref().take(max).collect();
+    if one_line.next().is_some() {
         t.push('…');
     }
     t.replace('&', "&&")
@@ -427,10 +438,11 @@ unsafe fn append(menu: HMENU, flags: MENU_ITEM_FLAGS, id: usize, text: &str) {
 }
 
 /// Builds a menu of a folder's subfolders and phrases.
-unsafe fn folder_menu(lib: &Library, folder: Option<u64>, max: usize, ids: &mut Vec<u64>, depth: u32) -> HMENU {
+unsafe fn folder_menu(lib: &Library, folder: Option<u64>, max: usize, ids: &mut Vec<u64>, depth: usize) -> HMENU {
     let menu = CreatePopupMenu().unwrap_or_default();
     let mut count = 0;
-    if depth < 16 {
+    // Include all folder levels accepted when loading existing libraries.
+    if depth < model::MAX_SAVED_DEPTH {
         for fid in lib.children(folder) {
             let f = lib.folder(fid).unwrap();
             if !f.enabled {
@@ -459,7 +471,7 @@ unsafe fn folder_menu(lib: &Library, folder: Option<u64>, max: usize, ids: &mut 
         let mut label = menu_text(if p.description.is_empty() { &p.content } else { &p.description }, 60);
         if !p.autotext.is_empty() {
             label.push('\t');
-            label.push_str(&p.autotext.replace('&', "&&"));
+            label.push_str(&menu_text(&p.autotext, model::MAX_AUTOTEXT));
         } else if p.hotkey.is_set() {
             label.push('\t');
             label.push_str(&p.hotkey.label());
@@ -504,6 +516,8 @@ fn tray_max_items(settings: &model::Settings) -> usize {
 unsafe fn show_popup(hwnd: HWND, tray: bool) {
     let sh = shared();
     let prev = GetForegroundWindow();
+    // Capture the original edit control before our popup takes focus.
+    let prev_focus = focused_control(prev);
     let settings = sh.settings.read().unwrap().clone();
     let lib = sh.lib.read().unwrap().clone();
     let clips = sh.clips.lock().unwrap().clone();
@@ -559,6 +573,7 @@ unsafe fn show_popup(hwnd: HWND, tray: bool) {
     let _ = PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0));
     let _ = DestroyMenu(menu);
     let cmd = cmd.0 as usize;
+    let target = prev_focus.map(|focus| Target::new(prev, focus));
     let back_to_prev = || {
         if !prev.0.is_null() {
             let _ = SetForegroundWindow(prev);
@@ -592,16 +607,16 @@ unsafe fn show_popup(hwnd: HWND, tray: bool) {
             remove_tray_icon(hwnd);
             std::process::exit(0);
         }
-        c if c >= CMD_CLIP_BASE => {
+        c @ CMD_CLIP_BASE..CMD_PHRASE_BASE => {
             back_to_prev();
-            if let Some(text) = clips.get(c - CMD_CLIP_BASE) {
-                enqueue(prev.0 as isize, Job::InsertText(text.clone()));
+            if let (Some(t), Some(text)) = (target, clips.get(c - CMD_CLIP_BASE)) {
+                enqueue(t, Job::InsertText(text.clone()));
             }
         }
         c if c >= CMD_PHRASE_BASE => {
             back_to_prev();
-            if let Some(pid) = ids.get(c - CMD_PHRASE_BASE) {
-                enqueue(prev.0 as isize, Job::Insert { phrase: *pid });
+            if let (Some(t), Some(pid)) = (target, ids.get(c - CMD_PHRASE_BASE)) {
+                enqueue(t, Job::Insert { phrase: *pid });
             }
         }
         _ => back_to_prev(),
@@ -659,48 +674,43 @@ unsafe fn translate(vk: u32, scan: u32, fg: HWND) -> Option<char> {
 
 /// Finds the longest active autotext accepted by `want` that the buffer ends with, whose
 /// preceding character passes the phrase's "before" rule.
-fn match_end(lib: &Library, want: &dyn Fn(&Phrase) -> bool, buf: &[char], global_before: &str) -> Option<(u64, usize)> {
-    let mut best: Option<(u64, usize)> = None;
+fn match_end<'a>(lib: &'a Library, want: &dyn Fn(&Phrase) -> bool, buf: &[char], before: Option<char>, global_before: &str) -> Option<(&'a Phrase, usize)> {
+    let mut best = None;
     for p in &lib.phrases {
-        if !want(p) || p.autotext.is_empty() || !lib.phrase_active(p) {
+        if !want(p) || p.autotext.is_empty() {
             continue;
         }
-        let ab: Vec<char> = p.autotext.chars().collect();
-        let n = ab.len();
-        if n == 0 || buf.len() < n {
+        // Avoid allocating a separate vector and traversing the folder tree
+        // for every phrase on every key press.
+        let n = p.autotext.chars().count();
+        if buf.len() < n {
             continue;
         }
         let tail = &buf[buf.len() - n..];
         let same = if p.case_sensitive {
-            tail == ab.as_slice()
+            tail.iter().copied().eq(p.autotext.chars())
         } else {
-            tail.iter().zip(ab.iter()).all(|(a, b)| a.to_lowercase().eq(b.to_lowercase()))
+            tail.iter().zip(p.autotext.chars()).all(|(a, b)| a.to_lowercase().eq(b.to_lowercase()))
         };
         if !same {
             continue;
         }
-        let prev = if buf.len() > n { Some(buf[buf.len() - n - 1]) } else { None };
-        if !p.before.allows(prev, global_before, &p.before_chars) {
+        let prev = if buf.len() > n { Some(buf[buf.len() - n - 1]) } else { before };
+        if !p.before.allows(prev, global_before, &p.before_chars) || !lib.phrase_active(p) {
             continue;
         }
         if best.map(|(_, l)| n > l).unwrap_or(true) {
-            best = Some((p.id, n));
+            best = Some((p, n));
         }
     }
     best
 }
 
-fn sentence_start(buf: &[char], delims: &str) -> bool {
-    let Some(&last) = buf.last() else { return false };
-    if last == '\n' {
-        return true;
-    }
-    if last != ' ' {
-        return false;
-    }
-    let trimmed: Vec<char> = buf.iter().rev().skip_while(|c| **c == ' ').copied().collect();
-    match trimmed.first() {
-        Some(c) => delims.contains(*c) && !c.is_whitespace(),
+fn sentence_start(buf: &[char], before: Option<char>, delims: &str) -> bool {
+    let mut chars = buf.iter().rev().copied().chain(before);
+    match chars.next() {
+        Some(' ') => chars.find(|c| *c != ' ').is_some_and(|c| delims.contains(c)),
+        Some(c) => c.is_whitespace() && delims.contains(c),
         None => false,
     }
 }
@@ -722,7 +732,12 @@ fn double_caps_fix(buf: &[char]) -> Option<(usize, String)> {
 
 fn is_password_edit(class: &str, style: i32) -> bool {
     let class = class.to_ascii_lowercase();
-    (class == "edit" || class.starts_with("richedit")) && style & ES_PASSWORD != 0
+    let native = if class.starts_with("windowsforms") {
+        class.split('.').nth(1).unwrap_or_default()
+    } else {
+        &class
+    };
+    (native == "edit" || native.starts_with("richedit")) && style & ES_PASSWORD != 0
 }
 
 // Standard Win32 controls expose a password flag. Custom fields may not expose it.
@@ -741,125 +756,158 @@ unsafe fn focused_control(fg: HWND) -> Option<isize> {
     Some(focus.0 as isize)
 }
 
-fn handle_key(vk: u32, scan: u32) -> bool {
-    let sh = shared();
-    let Ok(settings) = sh.settings.try_read() else { return false };
-    if !settings.enabled || FORM_OPEN.load(Ordering::SeqCst) {
-        return false;
+impl HookState {
+    fn reset_text(&mut self) {
+        self.buf.clear();
+        self.before = None;
     }
-    unsafe {
-        let fg = GetForegroundWindow();
-        HOOK_STATE.with(|st| {
-            let mut st = st.borrow_mut();
-            let fgv = fg.0 as isize;
-            let Some(focus) = focused_control(fg) else {
-                *st = HookState::default();
-                return false;
-            };
-            if fgv != st.fg || focus != st.focus {
-                st.buf.clear();
-                st.fg = fgv;
-                st.focus = focus;
+
+    fn push(&mut self, ch: char) {
+        if self.buf.len() == model::MAX_AUTOTEXT {
+            self.before = Some(self.buf.remove(0));
+        }
+        self.buf.push(ch);
+    }
+
+    fn expand(&mut self, p: &Phrase, n: usize, follow: Option<char>) -> Job {
+        let immediate = p.mode == TriggerMode::Immediate;
+        let erase = if p.delete_autotext { n - usize::from(immediate) } else { 0 };
+        let delimiter = follow.filter(|_| !p.remove_delimiter);
+        let (prefix, trailing) = if p.delete_autotext {
+            (None, delimiter)
+        } else if immediate {
+            (self.buf.last().copied(), None)
+        } else {
+            (delimiter, None)
+        };
+        // Keep only the known boundary. Generated text must not itself trigger
+        // another phrase, nor should we keep any form/clipboard data here.
+        self.reset_text();
+        self.before = trailing.or_else(|| match p.content.contains("{#") {
+            true => None,
+            false => p.content.chars().last(),
+        });
+        // Net keystrokes spent: a retained abbreviation or delimiter is also
+        // present in the result and must not reduce the reported saving.
+        let typed = (if p.delete_autotext { n } else { 0 })
+            + usize::from(!immediate && delimiter.is_none());
+        Job::Expand { erase, phrase: p.id, prefix, trailing, typed }
+    }
+
+    // Pure state transition shared by the Windows hook and simulated typing tests.
+    fn process_key(
+        &mut self,
+        v: VIRTUAL_KEY,
+        shortcut: bool,
+        translate: impl FnOnce() -> Option<char>,
+        lib: &Library,
+        settings: &model::Settings,
+    ) -> Option<Job> {
+        if shortcut {
+            // Ctrl+Backspace can delete a whole word; the buffer is no longer reliable.
+            self.reset_text();
+            return None;
+        }
+        if v.0 as u32 == settings.exec_key_vk {
+            let want = |p: &Phrase| p.mode == TriggerMode::Confirm;
+            if let Some((p, n)) = match_end(lib, &want, &self.buf, self.before, &settings.chars_before) {
+                return Some(self.expand(p, n, None));
             }
-            // Never expand inside KeyCraft's own window.
-            if fgv == sh.main_hwnd.load(Ordering::Relaxed) {
-                st.buf.clear();
-                return false;
-            }
-            let v = VIRTUAL_KEY(vk as u16);
-            match v {
-                VK_BACK => {
-                    st.buf.pop();
-                    return false;
+        }
+        match v {
+            VK_BACK => {
+                if self.buf.pop().is_none() {
+                    self.before = None;
                 }
-                VK_SHIFT | VK_LSHIFT | VK_RSHIFT | VK_CONTROL | VK_LCONTROL | VK_RCONTROL | VK_MENU | VK_LMENU | VK_RMENU
-                | VK_CAPITAL | VK_LWIN | VK_RWIN | VK_NUMLOCK => return false,
-                VK_ESCAPE | VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN | VK_HOME | VK_END | VK_PRIOR | VK_NEXT | VK_DELETE
-                | VK_INSERT => {
-                    st.buf.clear();
-                    return false;
-                }
-                _ => {}
+                return None;
             }
-            let ctrl = key_down(VK_CONTROL);
-            let alt = key_down(VK_MENU);
-            let altgr = key_down(VK_RMENU) && ctrl;
-            let win = key_down(VK_LWIN) || key_down(VK_RWIN);
-            if win || (ctrl && !altgr) || (alt && !ctrl) {
-                st.buf.clear();
-                return false;
+            VK_ESCAPE | VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN | VK_HOME | VK_END | VK_PRIOR
+            | VK_NEXT | VK_DELETE | VK_INSERT | VIRTUAL_KEY(0x70..=0x87) => {
+                self.reset_text();
+                return None;
             }
-            let Ok(lib) = sh.lib.try_read() else { return false };
+            _ => {}
+        }
+        let ch = translate()?;
+        let want = |p: &Phrase| p.mode.triggered_by(ch, &settings.chars_after, &p.after_chars);
+        if let Some((p, n)) = match_end(lib, &want, &self.buf, self.before, &settings.chars_before) {
+            return Some(self.expand(p, n, Some(ch)));
+        }
 
-            let phrase_of = |id: u64| lib.phrase(id);
-
-            if vk == settings.exec_key_vk {
-                let want = |p: &Phrase| p.mode == TriggerMode::Confirm;
-                if let Some((pid, n)) = match_end(&lib, &want, &st.buf, &settings.chars_before) {
-                    st.buf.clear();
-                    let delete = phrase_of(pid).map(|p| p.delete_autotext).unwrap_or(true);
-                    send_job(Job::Expand { erase: if delete { n } else { 0 }, phrase: pid, prefix: None, trailing: None, typed: n });
-                    return true;
-                }
-            }
-            let Some(ch) = translate(vk, scan, fg) else { return false };
-
-            // An autotext followed by the character its "after" rule asks for.
-            let want = |p: &Phrase| p.mode.triggered_by(ch, &settings.chars_after, &p.after_chars);
-            if let Some((pid, n)) = match_end(&lib, &want, &st.buf, &settings.chars_before) {
-                st.buf.clear();
-                let (delete, remove) = phrase_of(pid).map(|p| (p.delete_autotext, p.remove_delimiter)).unwrap_or((true, false));
-                let delim = if remove { None } else { Some(ch) };
-                let job = if delete {
-                    Job::Expand { erase: n, phrase: pid, prefix: None, trailing: delim, typed: n + 1 }
-                } else {
-                    Job::Expand { erase: 0, phrase: pid, prefix: delim, trailing: None, typed: n + 1 }
-                };
-                send_job(job);
-                return true;
-            }
-
-            if settings.chars_after.contains(ch) {
-                if settings.fix_double_caps {
-                    if let Some((n, fixed)) = double_caps_fix(&st.buf) {
-                        let len = st.buf.len();
-                        st.buf.truncate(len - n);
-                        st.buf.extend(fixed.chars());
-                        st.buf.push(ch);
+        if settings.chars_after.contains(ch) {
+            if settings.fix_double_caps {
+                if let Some((n, fixed)) = double_caps_fix(&self.buf) {
+                    let len = self.buf.len();
+                    // Never correct a word whose beginning has left the buffer.
+                    if n < len || !self.before.is_some_and(char::is_alphabetic) {
+                        self.buf.truncate(len - n);
                         let mut text = fixed;
                         text.push(ch);
-                        send_job(Job::Retype { erase: n, text });
-                        return true;
+                        for c in text.chars() { self.push(c); }
+                        return Some(Job::Retype { erase: n, text });
                     }
                 }
-            } else if settings.first_caps && ch.is_lowercase() && sentence_start(&st.buf, &settings.sentence_delimiters) {
-                let up: String = ch.to_uppercase().collect();
-                st.buf.extend(up.chars());
-                send_job(Job::Retype { erase: 0, text: up });
-                return true;
             }
+        } else if settings.first_caps && ch.is_lowercase()
+            && sentence_start(&self.buf, self.before, &settings.sentence_delimiters)
+        {
+            let text: String = ch.to_uppercase().collect();
+            for c in text.chars() { self.push(c); }
+            return Some(Job::Retype { erase: 0, text });
+        }
 
-            st.buf.push(ch);
-            if st.buf.len() > model::MAX_AUTOTEXT + 1 {
-                let extra = st.buf.len() - (model::MAX_AUTOTEXT + 1);
-                st.buf.drain(..extra);
-            }
-            let want = |p: &Phrase| p.mode == TriggerMode::Immediate;
-            if let Some((pid, n)) = match_end(&lib, &want, &st.buf, &settings.chars_before) {
-                st.buf.clear();
-                let delete = phrase_of(pid).map(|p| p.delete_autotext).unwrap_or(true);
-                // The last character was swallowed: erase the rest, or type it back.
-                let job = if delete {
-                    Job::Expand { erase: n - 1, phrase: pid, prefix: None, trailing: None, typed: n }
-                } else {
-                    Job::Expand { erase: 0, phrase: pid, prefix: Some(ch), trailing: None, typed: n }
-                };
-                send_job(job);
-                return true;
-            }
-            false
-        })
+        self.push(ch);
+        let want = |p: &Phrase| p.mode == TriggerMode::Immediate;
+        let (p, n) = match_end(lib, &want, &self.buf, self.before, &settings.chars_before)?;
+        Some(self.expand(p, n, None))
     }
+}
+
+fn handle_key(vk: u32, scan: u32) -> bool {
+    let v = VIRTUAL_KEY(vk as u16);
+    if matches!(v, VK_SHIFT | VK_LSHIFT | VK_RSHIFT | VK_CONTROL | VK_LCONTROL | VK_RCONTROL
+        | VK_MENU | VK_LMENU | VK_RMENU | VK_CAPITAL | VK_LWIN | VK_RWIN | VK_NUMLOCK) {
+        return false;
+    }
+    let sh = shared();
+    if FORM_OPEN.load(Ordering::SeqCst) {
+        // Windows may keep the destination in front while the form waits for activation.
+        // Never erase a stale abbreviation if the user has continued to type elsewhere.
+        if unsafe { GetForegroundWindow().0 as isize } != sh.main_hwnd.load(Ordering::SeqCst) {
+            INPUT_GENERATION.fetch_add(1, Ordering::SeqCst);
+            HOOK_STATE.with(|st| st.borrow_mut().reset_text());
+            FORM_STALE.store(true, Ordering::SeqCst);
+            sh.repaint();
+        }
+        return false;
+    }
+    INPUT_GENERATION.fetch_add(1, Ordering::SeqCst);
+    HOOK_STATE.with(|st| {
+        let mut st = st.borrow_mut();
+        let Some(target) = Target::current() else {
+            *st = HookState::default();
+            return false;
+        };
+        if target.window != st.fg || target.focus != st.focus {
+            st.reset_text();
+            st.fg = target.window;
+            st.focus = target.focus;
+        }
+        let (Ok(settings), Ok(lib)) = (sh.settings.try_read(), sh.lib.try_read()) else {
+            st.reset_text();
+            return false;
+        };
+        if !settings.enabled {
+            st.reset_text();
+            return false;
+        }
+        let ctrl = key_down(VK_CONTROL);
+        let altgr = key_down(VK_RMENU) && ctrl;
+        let shortcut = key_down(VK_LWIN) || key_down(VK_RWIN) || (v == VK_TAB && key_down(VK_SHIFT))
+            || (ctrl && !altgr) || (key_down(VK_MENU) && !ctrl);
+        let ch = || unsafe { translate(vk, scan, hwnd_from(target.window)) };
+        st.process_key(v, shortcut, ch, &lib, &settings).is_some_and(|job| enqueue(target, job))
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -876,15 +924,15 @@ fn is_extended(vk: u16) -> bool {
     matches!(vk, 0x21..=0x28 | 0x2D | 0x2E)
 }
 
-fn send(inputs: &[INPUT]) {
+fn send(inputs: &[INPUT]) -> bool {
     for chunk in inputs.chunks(200) {
-        unsafe {
-            SendInput(chunk, std::mem::size_of::<INPUT>() as i32);
-        }
+        let sent = unsafe { SendInput(chunk, std::mem::size_of::<INPUT>() as i32) };
+        if sent as usize != chunk.len() { return false; }
         if inputs.len() > 200 {
             std::thread::sleep(Duration::from_millis(5));
         }
     }
+    true
 }
 
 fn key_inputs(vk: u16, out: &mut Vec<INPUT>) {
@@ -893,15 +941,15 @@ fn key_inputs(vk: u16, out: &mut Vec<INPUT>) {
     out.push(ki(vk, 0, ext | KEYEVENTF_KEYUP));
 }
 
-fn tap(vk: u16, times: usize) {
+fn tap(vk: u16, times: usize) -> bool {
     let mut v = Vec::new();
     for _ in 0..times {
         key_inputs(vk, &mut v);
     }
-    send(&v);
+    send(&v)
 }
 
-fn type_text(s: &str) {
+fn text_inputs(s: &str) -> Vec<INPUT> {
     let mut v = Vec::new();
     for c in s.chars() {
         match c {
@@ -917,25 +965,30 @@ fn type_text(s: &str) {
             }
         }
     }
-    send(&v);
+    v
 }
 
-fn ctrl_chord(vk: u16) {
+fn type_text(s: &str) -> bool {
+    send(&text_inputs(s))
+}
+
+fn ctrl_chord(vk: u16) -> bool {
     let mut v = vec![ki(VK_CONTROL.0, 0, KEYBD_EVENT_FLAGS(0))];
     key_inputs(vk, &mut v);
     v.push(ki(VK_CONTROL.0, 0, KEYEVENTF_KEYUP));
-    send(&v);
+    send(&v)
 }
 
-fn wait_modifiers_released() {
+fn wait_modifiers_released() -> bool {
     let start = Instant::now();
     while start.elapsed() < Duration::from_secs(2) {
         let any = [VK_CONTROL, VK_MENU, VK_SHIFT, VK_LWIN, VK_RWIN].iter().any(|k| key_down(*k));
         if !any {
-            return;
+            return true;
         }
         std::thread::sleep(Duration::from_millis(10));
     }
+    false
 }
 
 // ---------------------------------------------------------------------------
@@ -1126,6 +1179,7 @@ fn clip_watcher() {
 
 fn lookup_phrase(lib: &Library, name: &str) -> Option<String> {
     let n = name.trim().to_lowercase();
+    if n.is_empty() { return None; }
     lib.phrases
         .iter()
         .find(|p| lib.phrase_active(p) &&
@@ -1140,32 +1194,49 @@ pub fn preview_phrase(lib: &Library, content: &str) -> macros::Expanded {
     macros::expand(content, &ctx)
 }
 
-fn prepare_phrase(lib: &Library, phrase: &Phrase, target: isize) -> Option<macros::Expanded> {
+pub fn try_preview_phrase(lib: &Library, content: &str) -> Result<macros::Expanded, &'static str> {
+    let clip = || "[Zwischenablage]".to_string();
+    let look = |n: &str| lookup_phrase(lib, n);
+    let ctx = macros::Context { now: macros::DateTime::now(), clipboard: &clip, lookup: &look };
+    macros::try_expand_with_answers(content, &ctx, &[])
+}
+
+fn prepare_phrase(lib: &Library, phrase: &Phrase, target: Target) -> Option<macros::Expanded> {
     let clip = || get_clipboard_text().unwrap_or_default();
     let look = |n: &str| lookup_phrase(lib, n);
     let ctx = macros::Context { now: macros::DateTime::now(), clipboard: &clip, lookup: &look };
-    let fields = macros::fields(&phrase.content, &ctx);
+    let report = |e: &'static str| {
+        shared().push_event(UiEvent::StorageError(e.to_owned()));
+        show_main_window();
+    };
+    let fields = macros::try_fields(&phrase.content, &ctx).map_err(report).ok()?;
     if fields.is_empty() {
-        return Some(macros::expand(&phrase.content, &ctx));
+        return macros::try_expand_with_answers(&phrase.content, &ctx, &[]).map_err(report).ok();
     }
     let sh = shared();
     let main = sh.main_hwnd.load(Ordering::SeqCst);
-    if main == 0 || !target_active(target) || main == target { return None; }
+    if main == 0 || !target_active(target) || main == target.window { return None; }
     let (reply, result) = channel();
+    FORM_STALE.store(false, Ordering::SeqCst);
     FORM_OPEN.store(true, Ordering::SeqCst);
     let hide_after = unsafe { !IsWindowVisible(hwnd_from(main)).as_bool() || IsIconic(hwnd_from(main)).as_bool() };
     sh.push_event(UiEvent::Form(crate::shared::FormRequest {
-        title: phrase.description.clone(), fields, target, hide_after, reply,
+        title: phrase.description.clone(), fields, target: target.window, hide_after, reply,
     }));
     show_main_window();
+    if unsafe { GetForegroundWindow().0 as isize } != main {
+        if let Some(ctx) = sh.ctx.get() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(egui::UserAttentionType::Informational));
+        }
+    }
     let response = result.recv();
     FORM_OPEN.store(false, Ordering::SeqCst);
     let answers = response.ok()??;
-    wait_modifiers_released();
+    if !wait_modifiers_released() { return None; }
     let delay = focus_wait(&*sh.settings.read().ok()?);
     std::thread::sleep(delay);
     if !target_active(target) { return None; }
-    Some(macros::expand_with_answers(&phrase.content, &ctx, &answers))
+    macros::try_expand_with_answers(&phrase.content, &ctx, &answers).map_err(report).ok()
 }
 
 pub fn finish_form(req: crate::shared::FormRequest, answers: Option<Vec<String>>) {
@@ -1204,55 +1275,114 @@ fn foreground_program() -> (String, String) {
     }
 }
 
-fn paste_with(keys: PasteKeys) {
+fn paste_with(keys: PasteKeys) -> bool {
     match keys {
         PasteKeys::ShiftInsert => {
             let mut v = vec![ki(VK_SHIFT.0, 0, KEYBD_EVENT_FLAGS(0))];
             key_inputs(VK_INSERT.0, &mut v);
             v.push(ki(VK_SHIFT.0, 0, KEYEVENTF_KEYUP));
-            send(&v);
+            send(&v)
         }
         _ => ctrl_chord(b'V' as u16),
     }
 }
 
-fn target_active(target: isize) -> bool {
-    target != 0 && unsafe { GetForegroundWindow().0 as isize } == target
-        && shared().settings.read().is_ok_and(|s| s.enabled)
-        && unsafe { focused_control(hwnd_from(target)).is_some() }
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Target {
+    window: isize,
+    focus: isize,
+    generation: u64,
 }
 
-fn type_slowly(mut s: &str, delay_ms: u64, target: isize) -> bool {
+impl Target {
+    fn new(window: HWND, focus: isize) -> Self {
+        Self { window: window.0 as isize, focus, generation: INPUT_GENERATION.load(Ordering::SeqCst) }
+    }
+
+    fn current() -> Option<Self> {
+        let window = unsafe { GetForegroundWindow() };
+        if window.0 as isize == shared().main_hwnd.load(Ordering::SeqCst) { return None; }
+        Some(Self::new(window, unsafe { focused_control(window) }?))
+    }
+
+    fn accepts(self, current: Option<Self>, explicit_tab: bool) -> bool {
+        current.is_some_and(|now| {
+            self.window == now.window && self.generation == now.generation
+                && (explicit_tab || self.focus == now.focus)
+        })
+    }
+}
+
+fn target_active(target: Target) -> bool {
+    target.accepts(Target::current(), false) && shared().settings.read().is_ok_and(|s| s.enabled)
+}
+
+// Keep long macro waits interruptible by Esc, pause or a change of focus.
+fn wait_while_active(duration: Duration, mut active: impl FnMut() -> bool) -> bool {
+    let start = Instant::now();
+    loop {
+        if !active() { return false; }
+        let left = duration.saturating_sub(start.elapsed());
+        if left.is_zero() { return true; }
+        std::thread::sleep(left.min(Duration::from_millis(25)));
+    }
+}
+
+fn text_batch(s: &str, delayed: bool) -> &str {
+    let mut end = 0;
+    for c in s.chars().take(if delayed { 1 } else { 50 }) {
+        end += c.len_utf8();
+        // A literal tab or newline can move focus in a single-line field.
+        // Don't queue any following text until the target is checked again.
+        if matches!(c, '\t' | '\n') { break; }
+    }
+    &s[..end]
+}
+
+fn type_slowly(mut s: &str, delay_ms: u64, target: Target) -> bool {
     while !s.is_empty() {
         if !target_active(target) {
             return false;
         }
-        // Even long strings are sent in short batches. Stop if the user switches windows.
-        let count = if delay_ms == 0 { 50 } else { 1 };
-        let end = s.char_indices().nth(count).map_or(s.len(), |(i, _)| i);
-        type_text(&s[..end]);
-        s = &s[end..];
-        if delay_ms > 0 {
-            std::thread::sleep(Duration::from_millis(delay_ms));
+        let batch = text_batch(s, delay_ms != 0);
+        if !type_text(batch) { return false; }
+        s = &s[batch.len()..];
+        let delay = if batch.ends_with(['\t', '\n']) { delay_ms.max(25) } else { delay_ms };
+        if delay > 0 && !s.is_empty()
+            && !wait_while_active(Duration::from_millis(delay), || target_active(target)) {
+            return false;
         }
     }
     true
 }
 
 // None means paste was unavailable: use keystrokes without destroying existing formats.
-fn paste_text(plain: &str, settings: &model::Settings, keys: PasteKeys, target: isize) -> Option<bool> {
+fn paste_text(plain: &str, settings: &model::Settings, keys: PasteKeys, target: Target) -> Option<bool> {
     let text = plain.replace("\r\n", "\n").replace('\n', "\r\n");
     let clip = OpenClip::acquire()?;
     let backup = if settings.clipboard_backup { Some(clip.backup()?) } else { None };
     if !target_active(target) {
         return Some(false);
     }
-    let seq = clip.replace(Some(&text))?;
+    clip.replace(Some(&text))?;
     drop(clip);
-    std::thread::sleep(Duration::from_millis(settings.plain_clb_delay_ms));
-    let ready = target_active(target) && seq != 0 && unsafe { GetClipboardSequenceNumber() } == seq;
+    // Windows can synthesize more text formats on CloseClipboard, changing the
+    // sequence number. Only accept the post-close value while we still own
+    // this exact text. Never adopt a subsequent copy from another program.
+    let seq = {
+        let Some(check) = OpenClip::acquire() else { return Some(false) };
+        let owner = unsafe { GetClipboardOwner() }.ok().map(|h| h.0 as isize);
+        if owner != Some(shared().engine_hwnd.load(Ordering::SeqCst))
+            || check.text().as_deref() != Some(&text) {
+            return Some(false);
+        }
+        let current = unsafe { GetClipboardSequenceNumber() };
+        OWN_CLIP_SEQ.store(current, Ordering::SeqCst);
+        current
+    };
+    let ready = wait_while_active(Duration::from_millis(settings.plain_clb_delay_ms), || target_active(target))
+        && seq != 0 && unsafe { GetClipboardSequenceNumber() } == seq && paste_with(keys);
     if ready {
-        paste_with(keys);
         std::thread::sleep(Duration::from_millis(settings.restore_clb_delay_ms));
     }
     if let Some(b) = backup {
@@ -1263,15 +1393,20 @@ fn paste_text(plain: &str, settings: &model::Settings, keys: PasteKeys, target: 
 
 /// Inserts expanded text into the program in front. Texts longer
 /// than UseClbFrom (100) characters are pasted through the clipboard, shorter ones are typed.
-fn output(e: &macros::Expanded, settings: &model::Settings, trailing: Option<char>, target: isize) -> bool {
+fn output(e: &macros::Expanded, settings: &model::Settings, trailing: Option<char>, mut target: Target) -> bool {
     if !target_active(target) {
         return false;
     }
-    let plain = e.plain();
+    let mut plain = e.plain();
     let (exe, class) = foreground_program();
     let keys = settings.paste_keys_for(&exe, &class);
-    let use_clip = keys != PasteKeys::TypeIt && e.is_plain() && settings.paste_instead_of_typing(plain.chars().count());
+    let use_clip = !plain.is_empty() && keys != PasteKeys::TypeIt && e.is_plain()
+        && settings.paste_instead_of_typing(plain.chars().count());
+    // Include a retained printable delimiter in the same paste. Otherwise the
+    // user could type the next word during the clipboard restoration delay.
+    let inline = trailing.filter(|c| !c.is_control());
     let pasted = if use_clip {
+        if let Some(c) = inline { plain.push(c); }
         CLIP_BUSY.store(true, Ordering::SeqCst);
         let result = paste_text(&plain, settings, keys, target);
         CLIP_BUSY.store(false, Ordering::SeqCst);
@@ -1291,28 +1426,42 @@ fn output(e: &macros::Expanded, settings: &model::Settings, trailing: Option<cha
                         return false;
                     }
                 }
-                Out::Key(k) => tap(*k, 1),
-                Out::Sleep(ms) => std::thread::sleep(Duration::from_millis(*ms)),
+                Out::Key(k) => {
+                    if !tap(*k, 1) { return false; }
+                    // Only an explicit {#TAB} may deliberately move to another
+                    // field. Never follow it into a password box or new window.
+                    if *k == VK_TAB.0 {
+                        std::thread::sleep(Duration::from_millis(25));
+                        let Some(next) = Target::current() else { return false };
+                        if !target.accepts(Some(next), true) { return false; }
+                        target = next;
+                    } else if *k == VK_RETURN.0 || *k == VK_ESCAPE.0 {
+                        std::thread::sleep(Duration::from_millis(25));
+                    }
+                }
+                Out::Sleep(ms) => {
+                    if !wait_while_active(Duration::from_millis(*ms), || target_active(target)) {
+                        return false;
+                    }
+                }
             }
         }
     }
     let mut back = e.cursor_back;
-    if let Some(c) = trailing {
+    if let Some(c) = trailing.filter(|_| pasted.is_none() || inline.is_none()) {
         if !target_active(target) {
             return false;
         }
-        type_text(&c.to_string());
-        if back > 0 {
-            back += 1;
-        }
+        if !type_text(&c.to_string()) { return false; }
     }
     if back > 0 {
+        back += usize::from(trailing.is_some());
         std::thread::sleep(Duration::from_millis(10));
         while back > 0 {
             if !target_active(target) {
                 return false;
             }
-            tap(VK_LEFT.0, back.min(100));
+            if !tap(VK_LEFT.0, back.min(100)) { return false; }
             back = back.saturating_sub(100);
         }
     }
@@ -1322,7 +1471,7 @@ fn output(e: &macros::Expanded, settings: &model::Settings, trailing: Option<cha
 /// The wait after a menu or hotkey before typing: FocusDelay + 80 ms, at least
 /// SimKeyDelay.
 fn focus_wait(settings: &model::Settings) -> Duration {
-    Duration::from_millis((settings.focus_delay_ms + 80).max(settings.sim_key_delay_ms))
+    Duration::from_millis(settings.focus_delay_ms.saturating_add(80).max(settings.sim_key_delay_ms))
 }
 
 fn record(phrase: Option<u64>, saved: i64, what: String) {
@@ -1344,7 +1493,7 @@ fn record(phrase: Option<u64>, saved: i64, what: String) {
     sh.repaint();
 }
 
-fn selected_text(target: isize) -> Option<String> {
+fn selected_text(target: Target) -> Option<String> {
     let clip = OpenClip::acquire()?;
     let backup = clip.backup();
     let before = unsafe { GetClipboardSequenceNumber() };
@@ -1352,7 +1501,7 @@ fn selected_text(target: isize) -> Option<String> {
     if !target_active(target) {
         return None;
     }
-    ctrl_chord(b'C' as u16);
+    if !ctrl_chord(b'C' as u16) { return None; }
     let start = Instant::now();
     while start.elapsed() < Duration::from_millis(500) && unsafe { GetClipboardSequenceNumber() } == before {
         std::thread::sleep(Duration::from_millis(20));
@@ -1367,7 +1516,7 @@ fn selected_text(target: isize) -> Option<String> {
         let owner = GetClipboardOwner().ok()?;
         let (mut owner_pid, mut target_pid) = (0, 0);
         GetWindowThreadProcessId(owner, Some(&mut owner_pid));
-        GetWindowThreadProcessId(hwnd_from(target), Some(&mut target_pid));
+        GetWindowThreadProcessId(hwnd_from(target.window), Some(&mut target_pid));
         if target_pid == 0 || target_pid != owner_pid || GetClipboardSequenceNumber() != seq {
             return None;
         }
@@ -1382,11 +1531,11 @@ fn selected_text(target: isize) -> Option<String> {
     Some(text)
 }
 
-fn worker(rx: Receiver<(isize, Job)>) {
+fn worker(rx: Receiver<(Target, Job)>) {
     while let Ok((target, job)) = rx.recv() {
         let sh = shared();
         let settings = sh.settings.read().unwrap().clone();
-        if !settings.enabled || target == 0 {
+        if !settings.enabled || target.window == 0 || !wait_modifiers_released() {
             continue;
         }
         match job {
@@ -1397,10 +1546,9 @@ fn worker(rx: Receiver<(isize, Job)>) {
                 if !target_active(target) { continue; }
                 let Some(e) = prepare_phrase(&lib, p, target) else { continue };
                 if !target_active(target) { continue; }
-                tap(VK_BACK.0, erase);
+                if !tap(VK_BACK.0, erase) { continue; }
                 if let Some(c) = prefix {
-                    if !target_active(target) { continue; }
-                    type_text(&c.to_string());
+                    if !target_active(target) || !type_text(&c.to_string()) { continue; }
                 }
                 if !output(&e, &settings, trailing, target) { continue; }
                 let saved = e.char_len() as i64 - typed as i64;
@@ -1409,7 +1557,6 @@ fn worker(rx: Receiver<(isize, Job)>) {
             Job::Insert { phrase } => {
                 let lib = sh.lib.read().unwrap().clone();
                 let Some(p) = lib.phrase(phrase).filter(|p| lib.phrase_active(p)) else { continue };
-                wait_modifiers_released();
                 std::thread::sleep(focus_wait(&settings));
                 if !target_active(target) { continue; }
                 let Some(e) = prepare_phrase(&lib, p, target) else { continue };
@@ -1417,7 +1564,6 @@ fn worker(rx: Receiver<(isize, Job)>) {
                 record(Some(p.id), e.char_len() as i64, format!("Eingefügt: {}", p.description));
             }
             Job::InsertText(t) => {
-                wait_modifiers_released();
                 std::thread::sleep(focus_wait(&settings));
                 let e = macros::Expanded { parts: vec![Out::Text(t.clone())], cursor_back: 0 };
                 if !output(&e, &settings, None, target) { continue; }
@@ -1425,11 +1571,10 @@ fn worker(rx: Receiver<(isize, Job)>) {
             }
             Job::Retype { erase, text } => {
                 if !target_active(target) { continue; }
-                tap(VK_BACK.0, erase);
+                if !tap(VK_BACK.0, erase) { continue; }
                 if target_active(target) { type_text(&text); }
             }
             Job::NewFromSelection => {
-                wait_modifiers_released();
                 if !target_active(target) { continue; }
                 CLIP_BUSY.store(true, Ordering::SeqCst);
                 let text = selected_text(target);
@@ -1451,41 +1596,34 @@ fn worker(rx: Receiver<(isize, Job)>) {
 const RUN_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 
 /// Asks a running KeyCraft to save and quit, and waits up to 5 s for it (used by the setup).
-pub fn quit_running_instance() {
+pub fn quit_running_instance() -> Result<(), String> {
     unsafe {
-        let Ok(h) = FindWindowW(w!("KeyCraftEngine"), PCWSTR::null()) else { return };
-        let _ = PostMessageW(h, WM_APP_QUIT, WPARAM(0), LPARAM(0));
+        let Ok(h) = FindWindowW(w!("KeyCraftEngine"), PCWSTR::null()) else { return Ok(()) };
+        PostMessageW(h, WM_APP_QUIT, WPARAM(0), LPARAM(0))
+            .map_err(|e| format!("Bitte KeyCraft zuerst beenden. {e}"))?;
         for _ in 0..50 {
             std::thread::sleep(Duration::from_millis(100));
             if FindWindowW(w!("KeyCraftEngine"), PCWSTR::null()).is_err() {
-                break;
+                std::thread::sleep(Duration::from_millis(300));
+                return Ok(());
             }
         }
-        std::thread::sleep(Duration::from_millis(300));
+        Err("KeyCraft läuft noch. Bitte prüfen Sie, ob Ihre Bausteine gespeichert wurden, beenden Sie KeyCraft und versuchen Sie es erneut.".into())
     }
 }
 
-pub fn set_autostart(on: bool) {
-    let exe = std::env::current_exe().unwrap_or_default();
-    set_autostart_for(on, &exe);
-}
-
-pub fn set_autostart_for(on: bool, exe: &std::path::Path) {
+pub fn set_autostart(on: bool) -> Result<(), String> {
     unsafe {
-        if on {
-            let exe = exe.display().to_string();
-            let value = wide(&format!("\"{exe}\" --minimized"));
-            let _ = RegSetKeyValueW(
-                HKEY_CURRENT_USER,
-                RUN_KEY,
-                w!("KeyCraft"),
-                REG_SZ.0,
-                Some(value.as_ptr() as *const core::ffi::c_void),
-                (value.len() * 2) as u32,
-            );
+        let status = if on {
+            let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+            let value = wide(&format!("\"{}\" --minimized", exe.display()));
+            RegSetKeyValueW(HKEY_CURRENT_USER, RUN_KEY, w!("KeyCraft"), REG_SZ.0,
+                Some(value.as_ptr().cast()), (value.len() * 2) as u32)
         } else {
-            let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN_KEY, w!("KeyCraft"));
-        }
+            RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN_KEY, w!("KeyCraft"))
+        };
+        if !on && status == ERROR_FILE_NOT_FOUND { return Ok(()); }
+        status.ok().map_err(|e| format!("Autostart konnte nicht geändert werden. {e}"))
     }
 }
 
@@ -1508,10 +1646,10 @@ fn file_dialog(save: bool, owner: isize) -> Option<PathBuf> {
             ..Default::default()
         };
         let ok = if save {
-            ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST;
+            ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
             GetSaveFileNameW(&mut ofn).as_bool()
         } else {
-            ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
+            ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
             GetOpenFileNameW(&mut ofn).as_bool()
         };
         if !ok {
@@ -1520,6 +1658,13 @@ fn file_dialog(save: bool, owner: isize) -> Option<PathBuf> {
         let len = file.iter().position(|c| *c == 0).unwrap_or(file.len());
         Some(PathBuf::from(String::from_utf16_lossy(&file[..len])))
     }
+}
+
+pub fn save_dialog(owner: isize) -> Option<PathBuf> {
+    file_dialog(true, owner)
+}
+pub fn open_dialog(owner: isize) -> Option<PathBuf> {
+    file_dialog(false, owner)
 }
 
 #[cfg(test)]
@@ -1531,6 +1676,9 @@ mod tests {
     fn skips_native_password_fields_only_for_edit_classes() {
         assert!(is_password_edit("Edit", ES_PASSWORD));
         assert!(is_password_edit("RICHEDIT50W", ES_PASSWORD | 0x1000));
+        assert!(is_password_edit("WindowsForms10.EDIT.app.0.37ea93_r8_ad1", ES_PASSWORD));
+        assert!(is_password_edit("WindowsForms10.RichEdit20W.app", ES_PASSWORD));
+        assert!(!is_password_edit("WindowsForms10.Button.app", ES_PASSWORD));
         assert!(!is_password_edit("Edit", 0));
         assert!(!is_password_edit("OtherClass", ES_PASSWORD));
     }
@@ -1541,7 +1689,191 @@ mod tests {
         lib.phrases[0].content = "{#insertclipboard} | Text".into();
         assert_eq!(preview_phrase(&lib, "{#insert #adr}").plain(), "[Zwischenablage] | Text");
         lib.folders[0].enabled = false;
-        assert!(preview_phrase(&lib, "{#insert #adr}").plain().is_empty());
+        assert!(try_preview_phrase(&lib, "{#insert #adr}").is_err());
+        let hint = preview_phrase(&lib, "{#insert #adr}").plain();
+        assert!(hint.contains("deaktiviert") && !hint.contains("Zwischenablage"));
+    }
+
+    fn simulate(st: &mut HookState, lib: &Library, s: &Settings, text: &str) -> Vec<Job> {
+        text.chars().filter_map(|c| {
+            let key = match c {
+                '\t' => VK_TAB,
+                '\n' => VK_RETURN,
+                ' ' => VK_SPACE,
+                _ => VK_A,
+            };
+            let result = st.process_key(key, false, || Some(c), lib, s);
+            assert!(st.buf.len() <= model::MAX_AUTOTEXT);
+            result
+        }).collect()
+    }
+
+    #[test]
+    fn all_confirmation_keys_work_without_typing_the_confirmation() {
+        let mut lib = Library::sample();
+        lib.phrases[0].mode = TriggerMode::Confirm;
+        for key in [VK_TAB, VK_RETURN, VK_SPACE, VK_INSERT] {
+            let s = Settings { exec_key_vk: key.0 as u32, ..Settings::default() };
+            let mut st = HookState::default();
+            assert!(simulate(&mut st, &lib, &s, "#Adr").is_empty());
+            assert_eq!(st.process_key(key, false, || panic!("confirmation was translated"), &lib, &s),
+                Some(Job::Expand { erase: 4, phrase: lib.phrases[0].id, prefix: None, trailing: None, typed: 5 }));
+            assert!(st.buf.is_empty());
+        }
+    }
+
+    #[test]
+    fn navigation_and_word_deletion_invalidate_pending_abbreviation() {
+        let lib = Library::sample();
+        let s = Settings::default();
+        let mut st = HookState::default();
+        for (vk, shortcut) in [(VK_ESCAPE, false), (VK_LEFT, false), (VK_INSERT, false),
+            (VK_F1, false), (VK_TAB, true), (VK_BACK, true)] {
+            assert!(simulate(&mut st, &lib, &s, "mfgx").is_empty());
+            assert!(st.process_key(vk, shortcut, || None, &lib, &s).is_none());
+            assert!(st.buf.is_empty());
+            assert!(simulate(&mut st, &lib, &s, " ").is_empty());
+        }
+        simulate(&mut st, &lib, &s, "mfgx");
+        st.process_key(VK_BACK, false, || None, &lib, &s);
+        assert!(matches!(simulate(&mut st, &lib, &s, " ").as_slice(),
+            [Job::Expand { erase: 3, trailing: Some(' '), typed: 3, .. }]));
+    }
+
+    #[test]
+    fn retained_delimiter_sets_a_real_boundary_between_expansions() {
+        let mut lib = Library::sample();
+        let s = Settings::default();
+        lib.phrases[1].before = model::BeforeMode::Space;
+        let mut st = HookState::default();
+        assert_eq!(simulate(&mut st, &lib, &s, "mfg #tel ").len(), 2);
+        assert_eq!(simulate(&mut st, &lib, &s, "(c)mfg ").len(), 1);
+        lib.phrases[0].remove_delimiter = true;
+        assert_eq!(simulate(&mut st, &lib, &s, "#adr #tel ").len(), 1);
+    }
+
+    #[test]
+    fn replacement_modes_restore_only_swallowed_characters() {
+        let mut lib = Library::sample();
+        let s = Settings::default();
+        for delete in [true, false] {
+            for remove in [true, false] {
+                let p = &mut lib.phrases[0];
+                p.delete_autotext = delete;
+                p.remove_delimiter = remove;
+                let jobs = simulate(&mut HookState::default(), &lib, &s, "#ADR,");
+                assert_eq!(jobs, [Job::Expand {
+                    erase: if delete { 4 } else { 0 },
+                    phrase: lib.phrases[0].id,
+                    prefix: (!delete && !remove).then_some(','),
+                    trailing: (delete && !remove).then_some(','),
+                    typed: (if delete { 4 } else { 0 }) + usize::from(remove),
+                }]);
+            }
+        }
+        lib.phrases[0].mode = TriggerMode::Immediate;
+        let jobs = simulate(&mut HookState::default(), &lib, &s, "#ADR");
+        assert!(matches!(jobs.as_slice(), [Job::Expand { erase: 0, prefix: Some('R'), typed: 0, .. }]));
+    }
+
+    #[test]
+    fn unicode_matching_keeps_longest_enabled_phrase_and_preceding_character() {
+        let mut lib = Library::sample();
+        let s = Settings::default();
+        lib.phrases[0].autotext = "üß".into();
+        lib.phrases[0].before = model::BeforeMode::Any;
+        lib.phrases[1].autotext = "ü".repeat(model::MAX_AUTOTEXT - 1) + "ß";
+        let full = lib.phrases[1].autotext.to_uppercase();
+        let phrase = lib.phrases[1].autotext.clone();
+        for (prefix, index) in [("", 1), ("xyz ", 1), ("xyz", 0)] {
+            let jobs = simulate(&mut HookState::default(), &lib, &s, &format!("{prefix}{phrase} "));
+            assert!(matches!(jobs.as_slice(), [Job::Expand { phrase, .. }] if *phrase == lib.phrases[index].id));
+        }
+        lib.phrases[1].enabled = false;
+        let jobs = simulate(&mut HookState::default(), &lib, &s, &format!("{phrase} "));
+        assert!(matches!(jobs.as_slice(), [Job::Expand { erase: 2, .. }]));
+        lib.phrases[0].case_sensitive = true;
+        assert!(simulate(&mut HookState::default(), &lib, &s, "Üß ").is_empty());
+        assert!(simulate(&mut HookState::default(), &lib, &s, &format!("{full} ")).is_empty());
+    }
+
+    #[test]
+    fn corrections_bound_history_and_skip_partial_words() {
+        let lib = Library::default();
+        let s = Settings { first_caps: true, fix_double_caps: true, ..Settings::default() };
+        let mut st = HookState::default();
+        let jobs = simulate(&mut st, &lib, &s, &"HAllo. über ".repeat(100));
+        assert_eq!(jobs.len(), 200);
+        assert_eq!(jobs[0], Job::Retype { erase: 5, text: "Hallo.".into() });
+        assert_eq!(jobs[1], Job::Retype { erase: 0, text: "Ü".into() });
+        let partial = "xHA".to_owned() + &"a".repeat(model::MAX_AUTOTEXT - 2) + " ";
+        assert!(simulate(&mut st, &lib, &s, &partial).is_empty());
+    }
+
+    #[test]
+    fn focus_and_pause_cancel_output_even_in_same_window() {
+        let initial = Target { window: 10, focus: 11, generation: 1 };
+        let neighbor = Target { focus: 12, ..initial };
+        assert!(initial.accepts(Some(initial), false));
+        assert!(!initial.accepts(Some(neighbor), false));
+        assert!(initial.accepts(Some(neighbor), true));
+        for explicit_tab in [false, true] {
+            assert!(!initial.accepts(None, explicit_tab));
+            assert!(!initial.accepts(Some(Target { window: 20, ..initial }), explicit_tab));
+            assert!(!initial.accepts(Some(Target { generation: 2, ..initial }), explicit_tab));
+        }
+        let mut checks = 0;
+        assert!(!wait_while_active(Duration::from_secs(60), || { checks += 1; checks < 2 }));
+        assert_eq!(checks, 2);
+    }
+
+    #[test]
+    fn popup_lists_nested_phrases_and_escapes_control_characters() {
+        assert_eq!(menu_text("A&B\0Ä\n🦊", 6), "A&&B Ä …");
+        let mut lib = Library::sample();
+        lib.folders.clear();
+        lib.phrases.truncate(1);
+        let mut parent = None;
+        for id in 100..118 {
+            lib.folders.push(model::Folder { id, parent, name: format!("Ebene {id}"), enabled: true });
+            parent = Some(id);
+        }
+        lib.phrases[0].folder = parent.unwrap();
+        for enabled in [true, false] {
+            lib.folders[7].enabled = enabled;
+            let mut ids = Vec::new();
+            unsafe {
+                let menu = folder_menu(&lib, None, 20, &mut ids, 0);
+                let _ = DestroyMenu(menu);
+            }
+            if enabled { assert_eq!(ids, [lib.phrases[0].id]); } else { assert!(ids.is_empty()); }
+        }
+    }
+
+    #[test]
+    fn text_batches_do_not_prequeue_a_second_field() {
+        assert_eq!(text_batch("Straße\tzweites Feld", false), "Straße\t");
+        assert_eq!(text_batch("🦊\r\nnächste Zeile", false), "🦊\r\n");
+        assert_eq!(text_batch("🦊Text", true), "🦊");
+        assert_eq!(text_batch(&"🦊".repeat(51), false), "🦊".repeat(50));
+    }
+
+    #[test]
+    fn unicode_output_has_paired_keystrokes_and_single_windows_newline() {
+        let events = text_inputs("Ä🦊\r\n\t");
+        assert_eq!(events.len(), 10);
+        for (i, pair) in events.as_chunks::<2>().0.iter().enumerate() {
+            let (down, up) = unsafe { (pair[0].Anonymous.ki, pair[1].Anonymous.ki) };
+            assert_eq!(down.dwExtraInfo, MAGIC);
+            assert_eq!(up.dwFlags, down.dwFlags | KEYEVENTF_KEYUP);
+            assert_eq!((up.wVk, up.wScan), (down.wVk, down.wScan));
+            if i < 3 {
+                assert_eq!(down.dwFlags, KEYEVENTF_UNICODE);
+                assert_eq!(down.wScan, "Ä🦊".encode_utf16().nth(i).unwrap());
+            } else {
+                assert_eq!(down.wVk, if i == 3 { VK_RETURN } else { VK_TAB });
+            }
+        }
     }
 
     #[test]
@@ -1551,24 +1883,24 @@ mod tests {
         let after_space = |p: &Phrase| p.mode.triggered_by(' ', &s.chars_after, &p.after_chars);
         let immediate = |p: &Phrase| p.mode == TriggerMode::Immediate;
         let buf: Vec<char> = "Gruß mfg".chars().collect();
-        assert!(match_end(&lib, &after_space, &buf, &s.chars_before).is_some());
+        assert!(match_end(&lib, &after_space, &buf, None, &s.chars_before).is_some());
         // A letter before the autotext: not allowed by the default "before" rule.
         let buf: Vec<char> = "xmfg".chars().collect();
-        assert!(match_end(&lib, &after_space, &buf, &s.chars_before).is_none());
+        assert!(match_end(&lib, &after_space, &buf, None, &s.chars_before).is_none());
         // ...but allowed when the phrase's before rule is "any character".
         let id = lib.phrases.iter().find(|p| p.autotext == "mfg").unwrap().id;
         lib.phrase_mut(id).unwrap().before = model::BeforeMode::Any;
-        assert!(match_end(&lib, &after_space, &buf, &s.chars_before).is_some());
+        assert!(match_end(&lib, &after_space, &buf, None, &s.chars_before).is_some());
         // Case-insensitive by default; nothing typed before counts as allowed.
         let buf: Vec<char> = "MFG".chars().collect();
-        assert!(match_end(&lib, &after_space, &buf, &s.chars_before).is_some());
+        assert!(match_end(&lib, &after_space, &buf, None, &s.chars_before).is_some());
         // Immediate mode: "(c)" after a space.
         let buf: Vec<char> = "Text (c)".chars().collect();
-        assert_eq!(match_end(&lib, &immediate, &buf, &s.chars_before).map(|m| m.1), Some(3));
+        assert_eq!(match_end(&lib, &immediate, &buf, None, &s.chars_before).map(|m| m.1), Some(3));
         // A phrase that waits for a comma is not run by a space.
         lib.phrase_mut(id).unwrap().mode = TriggerMode::Comma;
         let buf: Vec<char> = "mfg".chars().collect();
-        assert!(match_end(&lib, &after_space, &buf, &s.chars_before).is_none());
+        assert!(match_end(&lib, &after_space, &buf, None, &s.chars_before).is_none());
         // Paste rule: more than 100 characters are pasted.
         assert!(!s.paste_instead_of_typing(100));
         assert!(s.paste_instead_of_typing(101));
@@ -1578,14 +1910,7 @@ mod tests {
         assert_eq!(s.popup_hotkey.label(), "Alt+Leertaste");
         assert_eq!(s.new_phrase_hotkey.label(), "Strg+Alt+C");
         assert_eq!(double_caps_fix(&"HAllo".chars().collect::<Vec<_>>()), Some((5, "Hallo".to_string())));
-        assert!(sentence_start(&"Ende. ".chars().collect::<Vec<_>>(), &s.sentence_delimiters));
-        assert!(!sentence_start(&"Ende ".chars().collect::<Vec<_>>(), &s.sentence_delimiters));
+        assert!(sentence_start(&"Ende. ".chars().collect::<Vec<_>>(), None, &s.sentence_delimiters));
+        assert!(!sentence_start(&"Ende ".chars().collect::<Vec<_>>(), None, &s.sentence_delimiters));
     }
-}
-
-pub fn save_dialog(owner: isize) -> Option<PathBuf> {
-    file_dialog(true, owner)
-}
-pub fn open_dialog(owner: isize) -> Option<PathBuf> {
-    file_dialog(false, owner)
 }

@@ -21,6 +21,20 @@ Choose a Windows download from [Releases](https://github.com/DarkRuler54/KeyCraf
 
 The files are unsigned. Check the download source and verify the SHA-256 checksum before running them. You need a working OpenGL graphics driver. The prebuilt versions require no development tools.
 
+### Updating to 1.1.1
+
+Export your library first. Run the new installer to update the application in place.
+Existing libraries keep their contents. New samples are only created for new libraries.
+Check the startup option for all users in the installer. If it is disabled, you can
+manage startup for your own account in KeyCraft.
+
+If a form stays in the background, select KeyCraft on the taskbar before filling it in.
+Continuing to type in the destination cancels the request. Macro insertion uses the
+caret or the selected text. Missing or disabled references stop expansion. A template
+can use up to 8 reference levels, 256 references, 256 fields and 4096 explicit key
+presses or pauses. The template, combined referenced text and output are each
+limited to 4 MiB of UTF-8. Imported libraries can be up to 62 folders deep.
+
 ## Getting started
 
 The buttons and menus are in German. This guide uses the labels you will see on screen.

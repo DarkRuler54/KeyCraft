@@ -46,4 +46,5 @@ jobs:
           files: |
             dist/*-Setup.exe
             dist/*-Windows-x64.zip
+            dist/*-source.zip
             dist/*-SHA256.txt

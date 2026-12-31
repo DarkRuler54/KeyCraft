@@ -1,5 +1,7 @@
 # KeyCraft
 
+[English](README.en.md) · [Downloads](https://github.com/DarkRuler54/KeyCraft/releases)
+
 **Textbausteine und Kürzel für Windows 10 und 11 · Deutsch · Kostenlose Vollversion · MIT**
 
 Tippe `mfg` und drücke die Leertaste. KeyCraft setzt deine Grußformel ein. Mit `#termin`
@@ -24,6 +26,13 @@ Wähle unter **Releases** eine der beiden Windows-Dateien, sobald eine Version v
 
 Die Dateien sind nicht digital signiert. Prüfe Quelle und Prüfsumme vor dem Start.
 Du brauchst einen funktionierenden OpenGL-Grafiktreiber. Für die fertige App brauchst du keine Entwicklungswerkzeuge.
+
+### Update auf 1.1.1
+
+Sichere deine Bibliothek über **Exportieren** und starte das neue Setup. Die vorhandene
+Bibliothek bleibt erhalten. Bei einem Update werden keine Beispiele in die eigenen
+Bausteine hineinkopiert. Im Setup kannst du den Autostart für alle Benutzer überprüfen.
+Der persönliche Autostart lässt sich in KeyCraft ändern, wenn kein gemeinsamer aktiv ist.
 
 ## Erste Schritte
 
@@ -61,6 +70,15 @@ Viele Grüße
 
 Beim Auslösen fragt KeyCraft die Felder gemeinsam ab. **Einfügen** übernimmt die Antworten.
 **Esc** bricht ab. Die Antworten ändern die Vorlage nicht. Die Vorschau zeigt Standardwerte.
+Bleibt das Zielprogramm im Vordergrund, klicke zuerst auf KeyCraft in der Taskleiste.
+Weitere Eingaben im Zielprogramm brechen die wartende Formularanfrage ab.
+
+**Makro einfügen** setzt das Makro an der Schreibmarke ein oder ersetzt die markierte
+Passage. Ein fehlender oder deaktivierter Verweis unterbricht die Ausgabe. Pro Ausführung
+sind bis zu 8 Verweisebenen, 256 Verweise, 256 Felder und insgesamt 4096 explizite
+Tastendrücke und Pausen möglich. Vorlage, Summe der verknüpften Texte und Ausgabe
+dürfen jeweils höchstens 4 MiB UTF-8 belegen. Eine Taste kann 1 bis 100 Mal wiederholt
+werden, eine Pause kann bis zu 60 Sekunden dauern.
 
 | Beispiel | Ergebnis |
 | --- | --- |
@@ -81,6 +99,8 @@ Ordner per Rechtsklick deaktivieren. Die Autokorrektur für Satzanfänge und dop
 - Die Bibliothek liegt **unverschlüsselt** im Windows-Profil unter `%APPDATA%\KeyCraft`.
   **Exportieren** sichert die Bibliothek als JSON inklusive Kürzeln und Makros. **Importieren** fügt sie in
   einem deaktivierten Ordner hinzu. Prüfe den Inhalt und wähle per Rechtsklick **Aktivieren**.
+  Der Import ist auf 62 Ordnerebenen begrenzt, damit der zusätzliche Importordner Platz hat.
+  Eigene Sicherungen bitte außerhalb des Profilordners aufbewahren.
 - Die Kürzelerkennung verarbeitet Tastatureingaben in anderen Programmen. Vor der Eingabe von
   Passwörtern oder anderen vertraulichen Daten **Anhalten** wählen. Nicht jedes Passwortfeld ist erkennbar.
 - Der eigene Zwischenablage-Verlauf ist bei jedem Start aus. Die freiwillige Statistik ist standardmäßig aus.

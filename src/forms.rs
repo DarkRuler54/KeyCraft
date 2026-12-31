@@ -14,11 +14,15 @@ impl Form {
         Self { title, fields, first_frame: true }
     }
 
-    // TextEdit remembers prior text for undo. Discard that memory between requests.
-    fn forget_edits(&self, ctx: &egui::Context, id: Id) {
-        for i in 0..self.fields.len() {
-            ctx.data_mut(|d| d.remove::<egui::text_edit::TextEditState>(id.with(i)));
-        }
+    // TextEdit remembers prior text for undo, including after a window close or pause.
+    pub fn cancel(&self, ctx: &egui::Context) {
+        let id = Id::new("keycraft_form");
+        ctx.memory_mut(|mem| {
+            for i in 0..self.fields.len() {
+                mem.surrender_focus(id.with(i));
+                mem.data.remove::<egui::text_edit::TextEditState>(id.with(i));
+            }
+        });
     }
 
     /// None while open, Some(None) to cancel, Some(Some(values)) to insert.
@@ -26,7 +30,7 @@ impl Form {
         let id = Id::new("keycraft_form");
         let first = std::mem::take(&mut self.first_frame);
         if first {
-            self.forget_edits(ctx, id);
+            self.cancel(ctx);
         }
         let mut submit = false;
         let mut cancel = false;
@@ -69,7 +73,11 @@ impl Form {
                                 };
                                 let edit_id = id.with(i);
                                 let mut edit = input.id(edit_id).desired_width(f32::INFINITY).show(ui);
-                                if focus_text {
+                                // Tab selects a default for replacement, as on first open.
+                                // A mouse click must still place the caret at the clicked position.
+                                let keyboard_focus = edit.response.gained_focus()
+                                    && !edit.response.is_pointer_button_down_on() && !edit.response.clicked();
+                                if focus_text || keyboard_focus {
                                     use egui::text::{CCursor, CCursorRange};
                                     focus_text = false;
                                     edit.response.request_focus();
@@ -118,7 +126,7 @@ impl Form {
         });
         cancel |= modal.should_close();
         if cancel || submit {
-            self.forget_edits(ctx, id);
+            self.cancel(ctx);
             return Some((!cancel).then(|| self.fields.drain(..).map(|field| field.value).collect()));
         }
         None
@@ -128,20 +136,21 @@ impl Form {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use egui::Event;
 
-    fn fill_form(key: Key) -> Option<Option<Vec<String>>> {
-        let ctx = egui::Context::default();
-        let field = Field { label: "Name".into(), value: "Max".into(), kind: FieldKind::SingleLine };
-        let mut form = Form::new("Anrede".into(), vec![field]);
-        let mut answer = None;
-        let press = egui::Event::Key {
+    fn key_event(key: Key) -> Event {
+        Event::Key {
             key,
             physical_key: None,
             pressed: true,
             repeat: false,
             modifiers: egui::Modifiers::NONE,
-        };
-        for events in [vec![], vec![], vec![egui::Event::Text("Sören".into())], vec![press]] {
+        }
+    }
+
+    fn fill(ctx: &egui::Context, form: &mut Form, input: Vec<Event>) -> Option<Option<Vec<String>>> {
+        let mut answer = None;
+        for events in [vec![], vec![]].into_iter().chain(input.into_iter().map(|e| vec![e])) {
             let _ = ctx.run(egui::RawInput { events, ..Default::default() }, |ctx| {
                 if answer.is_none() {
                     answer = form.show(ctx);
@@ -151,9 +160,74 @@ mod tests {
         answer
     }
 
+    fn fill_form(key: Key) -> Option<Option<Vec<String>>> {
+        let ctx = egui::Context::default();
+        let field = Field { label: "Name".into(), value: "Max".into(), kind: FieldKind::SingleLine };
+        let mut form = Form::new("Anrede".into(), vec![field]);
+        let answer = fill(&ctx, &mut form, vec![Event::Text("Sören".into()), key_event(key)]);
+        assert!(TextEdit::load_state(&ctx, Id::new("keycraft_form").with(0usize)).is_none());
+        answer
+    }
+
     #[test]
     fn submit_or_cancel_with_keyboard() {
         assert_eq!(fill_form(Key::Enter), Some(Some(vec!["Sören".into()])));
         assert_eq!(fill_form(Key::Escape), Some(None));
+    }
+
+    #[test]
+    fn appointment_form_replaces_defaults_when_tabbing_between_fields() {
+        let ctx = egui::Context::default();
+        let fields = [("Name", "Alex"), ("Datum", ""), ("Uhrzeit", "10:00")].into_iter()
+            .map(|(label, value)| Field { label: label.into(), value: value.into(), kind: FieldKind::SingleLine })
+            .collect();
+        let mut form = Form::new("Termin".into(), fields);
+        let answer = fill(&ctx, &mut form, vec![
+            Event::Text("Jörg".into()), key_event(Key::Tab), Event::Text("05.01.".into()),
+            key_event(Key::Tab), Event::Text("13:30".into()), key_event(Key::Enter),
+        ]);
+        assert_eq!(answer, Some(Some(vec!["Jörg".into(), "05.01.".into(), "13:30".into()])));
+    }
+
+    #[test]
+    fn multiline_enter_and_external_cancel_clear_edit_history() {
+        let ctx = egui::Context::default();
+        let field = Field { label: "Nachricht".into(), value: String::new(), kind: FieldKind::MultiLine };
+        let mut form = Form::new("Antwort".into(), vec![field]);
+        let answer = fill(&ctx, &mut form, vec![
+            Event::Text("Zeile 1".into()), key_event(Key::Enter), Event::Text("Zeile 2".into()),
+        ]);
+        assert_eq!(answer, None);
+        assert_eq!(form.fields[0].value, "Zeile 1\nZeile 2");
+        let id = Id::new("keycraft_form").with(0usize);
+        assert!(TextEdit::load_state(&ctx, id).is_some());
+        form.cancel(&ctx);
+        assert!(TextEdit::load_state(&ctx, id).is_none());
+        assert!(!ctx.memory(|m| m.has_focus(id)));
+        let next = Field { label: "Name".into(), value: "Alex".into(), kind: FieldKind::SingleLine };
+        let mut next = Form::new("Neue Anfrage".into(), vec![next]);
+        let undo = Event::Key {
+            key: Key::Z, physical_key: None, pressed: true, repeat: false,
+            modifiers: egui::Modifiers::COMMAND,
+        };
+        assert_eq!(fill(&ctx, &mut next, vec![undo, key_event(Key::Enter)]), Some(Some(vec!["Alex".into()])));
+    }
+
+    #[test]
+    fn tab_and_space_choose_radio_and_checkbox_before_submission() {
+        let ctx = egui::Context::default();
+        let macros = crate::macros::Context {
+            now: Default::default(), clipboard: &String::new, lookup: &|_| None,
+        };
+        let template = "{#formradiogroup -text Versand -items Post|E-Mail} {#formcheckbox -text Rückruf -items Ja|Nein}";
+        let fields = crate::macros::try_fields(template, &macros).unwrap();
+        let mut form = Form::new("Versand".into(), fields);
+        let answer = fill(&ctx, &mut form, vec![
+            key_event(Key::Tab), key_event(Key::Tab), key_event(Key::Space),
+            key_event(Key::Tab), key_event(Key::Space), key_event(Key::Tab), key_event(Key::Enter),
+        ]);
+        let answers = answer.flatten().expect("Einfügen per Tastatur");
+        let text = crate::macros::try_expand_with_answers(template, &macros, &answers).unwrap();
+        assert_eq!(text.plain(), "E-Mail Ja");
     }
 }
